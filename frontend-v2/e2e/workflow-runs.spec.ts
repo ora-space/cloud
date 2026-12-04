@@ -77,6 +77,37 @@ test('workflow runs: v2-server executes a published workflow started from chat',
   await expect(row('未运行')).toBeVisible()
   expect((await runEvents).headers()['content-type']).toBe('text/event-stream')
 
+  const zoom = pane.getByRole('toolbar', { name: '运行画布视图控制' })
+  const files = pane.getByRole('button', { name: '工作区', exact: true })
+  const hint = pane.getByText('点击节点回到舞台并聚焦该步骤', { exact: true })
+  const viewport = page.viewportSize()!
+  for (const width of [viewport.width, 640]) {
+    await page.setViewportSize({ ...viewport, width })
+    await expect(zoom).toBeVisible()
+    await expect(files).toBeVisible()
+    const controlsBox = (await zoom.boundingBox())!
+    const filesBox = (await files.boundingBox())!
+    const hintBox = (await hint.boundingBox())!
+    expect(Math.abs(controlsBox.x - hintBox.x)).toBeLessThan(1)
+    expect(Math.abs(controlsBox.y + controlsBox.height / 2 - filesBox.y - filesBox.height / 2)).toBeLessThan(1)
+    expect(controlsBox.x + controlsBox.width).toBeLessThan(filesBox.x)
+    await expect(pane.getByLabel('工作流全图俯瞰').getByRole('heading', { name: '输出', exact: true })).toBeInViewport()
+    await screenshot(page, testInfo.outputPath(`overview-controls-${width}.png`))
+  }
+  await page.setViewportSize(viewport)
+  const showSidebar = pane.getByRole('button', { name: '展开对话列表' })
+  if (await showSidebar.isVisible()) await showSidebar.click()
+  await expect(demo).toBeVisible()
+  const zoomPercent = zoom.getByText(/^\d+%$/)
+  await expect(zoomPercent).toBeVisible()
+  const previousZoom = await zoomPercent.textContent()
+  await zoom.getByRole('button', { name: '放大运行画布' }).click()
+  await expect(zoomPercent).not.toHaveText(previousZoom!)
+  await files.click()
+  await expect(files).toHaveAttribute('aria-pressed', 'true')
+  await files.click()
+  await expect(files).toHaveAttribute('aria-pressed', 'false')
+
   // 再跑一次 creates a pending run of the same version; the sidebar lists it at once, although
   // every run it held had ended and it had stopped polling. The pending run is deleted again: one
   // left behind would keep the list polling and hide this check from the next spec run.

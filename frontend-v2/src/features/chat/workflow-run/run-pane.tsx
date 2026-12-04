@@ -150,6 +150,7 @@ function RunWorkspace({ tenantId, run, readOnly, hostedWorkspace, leading, refre
   const [conversationNodeId, setConversationNodeId] = useState<string | null>(null)
   const [openInspectorOnTheaterEnter, setOpenInspectorOnTheaterEnter] = useState(false)
   const [overviewFitRequestKey, setOverviewFitRequestKey] = useState(0)
+  const [overviewControlsTarget, setOverviewControlsTarget] = useState<HTMLDivElement | null>(null)
   const [startOpen, setStartOpen] = useState(false)
   const [resumeOpen, setResumeOpen] = useState(false)
   const [resumeRefusal, setResumeRefusal] = useState<ResumeRefusal>()
@@ -399,9 +400,15 @@ function RunWorkspace({ tenantId, run, readOnly, hostedWorkspace, leading, refre
               <span className="hidden sm:inline">在对话中追问</span>
             </Button>
           )}
-          {!hostedWorkspace && <WorkspaceToggle open={workspace.open} toggle={() => workspace.setOpen(!workspace.open)} />}
+          {viewMode === 'theater' && !hostedWorkspace && <WorkspaceToggle open={workspace.open} toggle={() => workspace.setOpen(!workspace.open)} />}
         </div>
       </header>
+      {viewMode === 'overview' && (
+        <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5">
+          <div ref={setOverviewControlsTarget} />
+          {!hostedWorkspace && <WorkspaceToggle open={workspace.open} toggle={() => workspace.setOpen(!workspace.open)} />}
+        </div>
+      )}
       <WorkspaceSplit
         id="run"
         panel={
@@ -409,11 +416,6 @@ function RunWorkspace({ tenantId, run, readOnly, hostedWorkspace, leading, refre
         }
       >
         <div ref={stageAreaRef} aria-label={viewMode === 'theater' ? '运行舞台' : undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {!readOnly && run.status === 'pending' && viewMode === 'overview' && (
-            <p className="absolute inset-x-0 top-3 z-10 mx-auto w-fit rounded-md border bg-background/90 px-3 py-1.5 text-xs text-muted-foreground shadow-sm">
-              还没开始：点右上角「启动」，填写输入后运行
-            </p>
-          )}
           <RunStarterContext.Provider value={isStarter}>
           {viewMode === 'theater' ? (
             <RunTheater
@@ -441,7 +443,14 @@ function RunWorkspace({ tenantId, run, readOnly, hostedWorkspace, leading, refre
               }}
             />
           ) : (
-            <RunOverviewCanvas run={run} focusedNodeId={stageFocusNodeId} onFocusNode={focusNodeFromOverview} artifacts={artifacts} fitRequestKey={overviewFitRequestKey} />
+            <RunOverviewCanvas
+              run={run}
+              focusedNodeId={stageFocusNodeId}
+              onFocusNode={focusNodeFromOverview}
+              controlsTarget={overviewControlsTarget}
+              artifacts={artifacts}
+              fitRequestKey={overviewFitRequestKey}
+            />
           )}
           </RunStarterContext.Provider>
         </div>

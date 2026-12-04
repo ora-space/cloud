@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
   Background,
@@ -70,6 +71,7 @@ interface RunOverviewCanvasProps {
   run: GraphWorkflowRun;
   focusedNodeId: string | null;
   onFocusNode: (nodeId: string) => void;
+  controlsTarget: HTMLDivElement | null;
   /** Used for a soft per-node artifact affordance (count only). */
   artifacts?: WorkflowArtifact[];
   /**
@@ -154,7 +156,7 @@ function RunOverviewViewportControls({ onFit }: { onFit: () => void }) {
 
   return (
     <div
-      className="absolute right-3 top-3 z-10 flex items-center rounded-lg border border-border/80 bg-background/95 p-px shadow-sm backdrop-blur"
+      className="flex items-center rounded-lg border border-border/80 bg-background p-px"
       role="toolbar"
       aria-label={t("workflowRun.overview.zoomControls")}
     >
@@ -209,6 +211,7 @@ export function RunOverviewCanvas({
   run,
   focusedNodeId,
   onFocusNode,
+  controlsTarget,
   artifacts = [],
   fitRequestKey = 0,
 }: RunOverviewCanvasProps) {
@@ -306,6 +309,14 @@ export function RunOverviewCanvas({
       aria-label={t("workflowRun.overview.label")}
     >
       <ReactFlowProvider>
+        {controlsTarget && createPortal(
+          <RunOverviewViewportControls
+            onFit={() => {
+              userAdjustedRef.current = false;
+            }}
+          />,
+          controlsTarget,
+        )}
         <RunOverviewStatusProvider
           states={nodeStates}
           focusedNodeId={overviewFocusedId}
@@ -345,11 +356,6 @@ export function RunOverviewCanvas({
               snapshotId={snapshot.id}
               fitRequestKey={fitRequestKey}
               userAdjustedRef={userAdjustedRef}
-            />
-            <RunOverviewViewportControls
-              onFit={() => {
-                userAdjustedRef.current = false;
-              }}
             />
             <Background
               id="run-overview-dots"
