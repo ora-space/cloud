@@ -35,6 +35,13 @@ describe('desktop authorize result', () => {
     expect(seen).toEqual(['GET /api/v1/me'])
   })
 
+  it('falls back to the nameless sentence when the display name is empty', async () => {
+    fakeBackend((c) => (c.url === '/api/v1/me' ? { status: 200, data: { ...demoUser, displayName: '' } } : undefined))
+    renderAt('/desktop/authorize/done?result=signed-in')
+    expect(await screen.findByText(`desktop 已连上 ${host}`)).toBeInTheDocument()
+    expect(screen.queryByText(/「」/)).not.toBeInTheDocument()
+  })
+
   it('shows the sign-in without a name when the server cannot be reached', async () => {
     fakeBackend((c) => (c.url === '/api/v1/me' ? { status: 500, data: {} } : undefined))
     renderAt('/desktop/authorize/done?result=signed-in')

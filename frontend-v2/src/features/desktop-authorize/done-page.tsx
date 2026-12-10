@@ -22,13 +22,14 @@ export default function DesktopAuthorizeDonePage() {
   const [params] = useSearchParams()
   const result = resultFrom(params)
   const signedIn = result === 'signed-in'
-  const me = useGetApiV1Me({ query: { enabled: signedIn, retry: false, refetchOnWindowFocus: false } })
+  const me = useGetApiV1Me({ query: { enabled: signedIn, retry: false, staleTime: Infinity, refetchOnWindowFocus: false, refetchOnReconnect: false } })
+  const name = me.data?.displayName
   const host = window.location.host
 
   let title, body
   if (signedIn) {
     title = '已登录 Ora desktop'
-    body = me.data ? `desktop 已以「${me.data.displayName}」的身份连上 ${host}` : `desktop 已连上 ${host}`
+    body = name ? `desktop 已以「${name}」的身份连上 ${host}` : `desktop 已连上 ${host}`
   } else if (result === 'cancelled') {
     title = '已取消'
     body = 'desktop 没有登录'
