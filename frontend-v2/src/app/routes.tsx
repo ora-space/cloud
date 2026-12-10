@@ -11,12 +11,18 @@ export const routes: RouteObject[] = [
     hydrateFallbackElement: <p className="p-4 text-sm text-muted-foreground">加载中…</p>,
     children: [{ index: true, lazy: async () => ({ Component: (await import('@/features/invite/page')).default }) }],
   },
-  // Ora desktop's sign-in lands here (A6 D6): it needs the browser's session, not a workspace.
+  // Ora desktop's sign-in lands here (A6 D6): the confirmation needs the browser's session, not a
+  // workspace. The result page after it needs neither, so a visitor without a session still sees it.
   {
     path: '/desktop/authorize',
-    element: <SessionGate><Outlet /></SessionGate>,
     hydrateFallbackElement: <p className="p-4 text-sm text-muted-foreground">加载中…</p>,
-    children: [{ index: true, lazy: async () => ({ Component: (await import('@/features/desktop-authorize/page')).default }) }],
+    children: [
+      {
+        element: <SessionGate><Outlet /></SessionGate>,
+        children: [{ index: true, lazy: async () => ({ Component: (await import('@/features/desktop-authorize/page')).default }) }],
+      },
+      { path: 'done', lazy: async () => ({ Component: (await import('@/features/desktop-authorize/done-page')).default }) },
+    ],
   },
   {
     path: '/',
