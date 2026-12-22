@@ -299,6 +299,25 @@ describe('personal Agent configuration editor', () => {
   })
 })
 
+it('retains the configured state and success message after saving a key for the selected connection', async () => {
+  const keyless = agentConnection({ credentialConfigured: false })
+  server.use(
+    http.put(CONNECTIONS + '/mc1/credential', async () => {
+      keyless.credentialConfigured = true
+      keyless.version = 2
+      return HttpResponse.json({ resource: keyless })
+    }),
+  )
+  mountEditor(agentContext(), { connections: [keyless] })
+  const user = userEvent.setup()
+  expect(await screen.findByText('API Key 未配置', { exact: false })).toBeInTheDocument()
+  await user.type(screen.getByLabelText('API Key'), 'synthetic-key')
+  await user.click(screen.getByRole('button', { name: '保存 API Key' }))
+  expect(await screen.findByText('API Key 已更新')).toBeInTheDocument()
+  expect(screen.getByText('API Key 已配置', { exact: false })).toBeInTheDocument()
+  expect(screen.queryByText('API Key 未配置', { exact: false })).not.toBeInTheDocument()
+})
+
 describe('global default credentials', () => {
   it('keeps credentials on the mounted default draft when the server default changes in the background', async () => {
     const second = agentConnection({ id: 'mc2', name: 'Second Messages' })

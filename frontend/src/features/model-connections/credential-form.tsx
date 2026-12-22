@@ -23,11 +23,15 @@ export function CredentialForm({ connection }: { connection: ModelConnection }) 
   const [outcome, setOutcome] = useState<{ kind: 'error' | 'success'; message: string } | null>(
     null,
   )
-  async function perform(action: () => Promise<void>) {
+  async function perform(action: () => Promise<ModelConnection>) {
     setBusy(true)
     setOutcome(null)
     try {
-      await action()
+      const updated = await action()
+      queryClient.setQueryData<ModelConnection[]>(
+        getGetApiV1MeModelConnectionsQueryKey(),
+        (current) => current?.map((item) => (item.id === updated.id ? updated : item)),
+      )
       await queryClient.invalidateQueries({ queryKey: getGetApiV1MeModelConnectionsQueryKey() })
       setOutcome({ kind: 'success', message: 'API Key 已更新' })
     } catch (error) {

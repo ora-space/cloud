@@ -88,7 +88,9 @@ export function AgentConnectionTools({
         />
       )}
       {selected && (
-        <CredentialForm key={selected.id + ':' + selected.version} connection={selected} />
+        // Credential writes advance the connection version; keying by id keeps the form mounted
+        // across that authoritative refresh so its success or error outcome is not discarded.
+        <CredentialForm key={selected.id} connection={selected} />
       )}
     </section>
   )

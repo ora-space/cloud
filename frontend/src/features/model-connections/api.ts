@@ -107,11 +107,14 @@ export function useSaveModelDefault() {
  * immediately; a rejection is reduced to its safe fault code because HTTP errors
  * retain request configuration, which can contain the submitted credential.
  */
-export async function writeCredential(connection: ModelConnection, apiKey: string): Promise<void> {
+export async function writeCredential(
+  connection: ModelConnection,
+  apiKey: string,
+): Promise<ModelConnection> {
   try {
     const operation = { connectionId: connection.id, version: connection.version }
     const headers = mutationHeaders(idempotencyKeyFor({ current: null }, operation))
-    await putApiV1MeModelConnectionsMcidCredential(
+    const result = await putApiV1MeModelConnectionsMcidCredential(
       connection.id,
       {
         apiKey,
@@ -119,6 +122,7 @@ export async function writeCredential(connection: ModelConnection, apiKey: strin
       },
       { headers },
     )
+    return result.resource
   } catch (error) {
     // oxlint-disable-next-line preserve-caught-error -- HTTP causes retain secret request configuration and must not escape this boundary.
     throw new Error(faultCode(error) ?? 'internal')
@@ -126,11 +130,12 @@ export async function writeCredential(connection: ModelConnection, apiKey: strin
 }
 
 /** Clears the write-only credential; raw values never enter this request. */
-export async function clearCredential(connection: ModelConnection): Promise<void> {
+export async function clearCredential(connection: ModelConnection): Promise<ModelConnection> {
   try {
-    await deleteApiV1MeModelConnectionsMcidCredential(connection.id, {
+    const result = await deleteApiV1MeModelConnectionsMcidCredential(connection.id, {
       version: connection.version,
     })
+    return result.resource
   } catch (error) {
     // oxlint-disable-next-line preserve-caught-error -- Credential errors share the same safe fault-only boundary as writes.
     throw new Error(faultCode(error) ?? 'internal')
