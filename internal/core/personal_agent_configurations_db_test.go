@@ -126,6 +126,67 @@ func TestPersonalAgentConfigurationCASClearAndReplay(t *testing.T) {
 	expectModelFault(t, err, "idempotency_conflict")
 }
 
+// Observed install progress does not change the space's release selection. A writeback from a
+// live workspace must keep the personal configuration's editing context and its save guard stable;
+// only a real selection change may turn the draft stale.
+func TestPersonalAgentConfigurationIgnoresObservedInstallWriteback(t *testing.T) {
+	s := newPersonalAgentScene(t)
+	if _, err := s.request("PUT", "", uuid.NewString(), s.body(0)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.request("GET", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workspace string
+	var revision int64
+	if err := s.store.Pool.QueryRow(`SELECT w.id,sp.desired_revision FROM workspaces w
+		JOIN projects p ON p.id=w.project_id JOIN space_plugins sp ON sp.space_id=p.space_id
+		WHERE p.space_id=$1 AND w.kind='main' AND w.deleted_at IS NULL
+		AND sp.source_namespace='official' AND sp.identifier='ora-space.claude'`, s.space).Scan(&workspace, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.Pool.Exec(`INSERT INTO workspace_plugin_instances(workspace_id,tenant_id,owner_user_id,project_id,source_namespace,identifier,observed_state,desired_revision)
+		SELECT w.id,w.tenant_id,w.owner_user_id,w.project_id,'official','ora-space.claude','pending',$2 FROM workspaces w WHERE w.id=$1`, workspace, revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.transact(context.Background(), func(tx *transaction) Object {
+		pluginInstanceWriteback(tx, Object{"workspaceId": workspace}, claudeAgentCLI, "installed", "1.0.0", nil, revision)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.request("GET", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.N("selectionVersion") != before.N("selectionVersion") {
+		t.Fatalf("install writeback changed selectionVersion: before=%v after=%v", before.N("selectionVersion"), after.N("selectionVersion"))
+	}
+	row, err := s.store.transact(context.Background(), func(tx *transaction) Object {
+		return tx.spacePluginRow(s.space, "official", "ora-space.claude")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.S("observedState") != "installed" || row.S("observedVersion") != "1.0.0" {
+		t.Fatalf("observed install state not recorded: %v", row)
+	}
+	body := s.body(1)
+	if _, err := s.request("PUT", "", uuid.NewString(), body); err != nil {
+		t.Fatalf("save after observed writeback: %v", err)
+	}
+	if _, err := s.store.Pool.Exec(`UPDATE space_plugins SET desired_version='2.0.0',
+		selected_release=jsonb_set(selected_release,'{version}','"2.0.0"'),
+		desired_revision=desired_revision+1,version=version+1
+		WHERE space_id=$1 AND source_namespace='official' AND identifier='ora-space.claude'`, s.space); err != nil {
+		t.Fatal(err)
+	}
+	body = s.body(2)
+	_, err = s.request("PUT", "", uuid.NewString(), body)
+	expectModelFault(t, err, "agent_release_conflict")
+}
+
 func TestPersonalAgentConfigurationRepairAndOwnership(t *testing.T) {
 	s := newPersonalAgentScene(t)
 	_, err := s.request("PUT", "", uuid.NewString(), s.body(0))

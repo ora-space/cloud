@@ -297,7 +297,10 @@ func pluginInstanceWriteback(t *transaction, op Object, pluginID, state, version
 		aggregate = pluginAggregate(desiredState, flat)
 		syncSpaceAgent(t, row.S("spaceId"), desired.S("tenantId"), pluginID, aggregate, desiredState)
 	}
-	t.exec(`UPDATE space_plugins SET observed_state=$4,observed_version=$5,install_error=$6,version=version+1,updated_at=now() WHERE space_id=$1 AND source_namespace=$2 AND identifier=$3`,
+	// Observed install progress is not a selection change: advancing the row version would invalidate
+	// an administrator's optimistic guard and the personal configuration's editing context while the
+	// pinned release stayed the same.
+	t.exec(`UPDATE space_plugins SET observed_state=$4,observed_version=$5,install_error=$6,updated_at=now() WHERE space_id=$1 AND source_namespace=$2 AND identifier=$3`,
 		row.S("spaceId"), namespace, identifier, aggregate, nullable(version), err)
 	t.events = append(t.events, SpaceEvent{Type: "space.plugins_updated", SpaceID: row.S("spaceId")})
 }
