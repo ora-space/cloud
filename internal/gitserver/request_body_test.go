@@ -1,11 +1,14 @@
 package gitserver
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,9 +28,6 @@ import (
 
 // cgiRecordHeader names the file the test binary writes when it stands in for git http-backend.
 const cgiRecordHeader = "X-Ora-Test-Record"
-
-// cgiRecordEnv is the CGI child's view of cgiRecordHeader.
-const cgiRecordEnv = "HTTP_X_ORA_TEST_RECORD"
 
 // incompressibleBytes returns size deterministic pseudo-random bytes. Git cannot compress them, so
 // a commit carrying them makes the push body exceed Git's default 1 MiB http.postBuffer.
@@ -83,7 +83,7 @@ func (h *harness) bufferedFiles() []string {
 }
 
 // waitForBufferedFiles waits until the request body buffer holds a file, proving the handler has
-// started buffering the unknown-length body.
+// started buffering the chunked body.
 func (h *harness) waitForBufferedFiles() {
 	h.t.Helper()
 	waitFor(h.t, func() bool { return len(h.bufferedFiles()) > 0 }, "handler did not start buffering the request body")
@@ -107,22 +107,43 @@ func waitFor(t *testing.T, condition func() bool, message string) {
 	}
 }
 
+// chunkFrame frames one chunk of an HTTP/1.1 chunked body.
+func chunkFrame(data []byte) []byte {
+	return []byte(fmt.Sprintf("%x\r\n%s\r\n", len(data), data))
+}
+
 // rawChunkedPost opens an HTTP/1.1 connection with a chunked POST whose body is only partially sent;
 // the caller completes or aborts it. It returns the connection.
-func (h *harness) rawChunkedPost(execution, service string, partial []byte) *tls.Conn {
+func (h *harness) rawChunkedPost(execution, service string, partial []byte, headers ...[2]string) *tls.Conn {
 	h.t.Helper()
 	address := h.repo.Listener.Addr().String()
 	conn, err := tls.Dial("tcp", address, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: h.pki.pool, Certificates: []tls.Certificate{h.sandbox.pair}})
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	head := fmt.Sprintf("POST /%s/%s.git/git-%s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-git-%s-request\r\nTransfer-Encoding: chunked\r\n%s: %s\r\n\r\n%x\r\n%s\r\n",
-		h.tenant, h.project, service, address, service, ExecutionHeader, execution, len(partial), partial)
-	if _, err := conn.Write([]byte(head)); err != nil {
+	head := fmt.Sprintf("POST /%s/%s.git/git-%s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-git-%s-request\r\nTransfer-Encoding: chunked\r\n%s: %s\r\n",
+		h.tenant, h.project, service, address, service, ExecutionHeader, execution)
+	for _, header := range headers {
+		head += header[0] + ": " + header[1] + "\r\n"
+	}
+	if _, err := conn.Write(append([]byte(head+"\r\n"), chunkFrame(partial)...)); err != nil {
 		_ = conn.Close()
 		h.t.Fatal(err)
 	}
 	return conn
+}
+
+// readResponse reads the answer a raw connection receives within a bounded time.
+func (h *harness) readResponse(conn *tls.Conn) *http.Response {
+	h.t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		h.t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		h.t.Fatalf("reading the answer failed: %v", err)
+	}
+	return response
 }
 
 // recordCGI stands in for git http-backend: it writes what the CGI child received to the file the
@@ -149,7 +170,10 @@ func recordCGI() {
 	fmt.Print("Status: 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\n\r\n")
 }
 
-// A push above Git's default http.postBuffer travels with unknown length; the Git Server must
+// cgiRecordEnv is the CGI child's view of cgiRecordHeader.
+const cgiRecordEnv = "HTTP_X_ORA_TEST_RECORD"
+
+// A push above Git's default http.postBuffer travels chunked over HTTP/1.1; the Git Server must
 // buffer it and still enforce the pre-receive rules on what arrives.
 func TestLargePushWithUnknownLengthBodySucceeds(t *testing.T) {
 	h := newHarness(t)
@@ -278,7 +302,7 @@ func TestOversizeUnknownLengthBodyIsRejected(t *testing.T) {
 	}
 }
 
-// Closing the connection in the middle of an unknown-length body removes the temporary file and
+// Closing the connection in the middle of a chunked body removes the temporary file and
 // releases its slot, so the next large push succeeds.
 func TestInterruptedUnknownLengthBodyReleasesBufferedResources(t *testing.T) {
 	h := newHarness(t)
@@ -307,7 +331,7 @@ func TestInterruptedUnknownLengthBodyReleasesBufferedResources(t *testing.T) {
 	}
 }
 
-// When every buffering slot is in use another unknown-length push is answered 503 at once; after a
+// When every buffering slot is in use another chunked push is answered 503 at once; after a
 // slot is released the same push succeeds.
 func TestBufferedBodyConcurrencyIsBounded(t *testing.T) {
 	h := newHarness(t)
@@ -338,6 +362,64 @@ func TestBufferedBodyConcurrencyIsBounded(t *testing.T) {
 	if got := h.remoteRef(ref); got != head {
 		t.Fatalf("delivery ref = %q, want %q", got, head)
 	}
+}
+
+// A chunked body that stops arriving is abandoned: the server answers 408, removes the temporary
+// file and returns its slot, so a connection that hangs cannot keep capacity from other tenants.
+func TestStalledChunkedBodyTimesOutAndReleasesResources(t *testing.T) {
+	h := newHarness(t)
+	h.service.bodies.idle = 300 * time.Millisecond
+	h.grant("deliver-stalled")
+	conn := h.rawChunkedPost("deliver-stalled", "receive-pack", []byte("partial request body"))
+	t.Cleanup(func() { _ = conn.Close() })
+	h.waitForBufferedFiles()
+	if len(h.service.bodies.slots) != 1 {
+		t.Fatalf("buffered slots in use = %d, want 1", len(h.service.bodies.slots))
+	}
+	response := h.readResponse(conn)
+	defer response.Body.Close()
+	answer, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusRequestTimeout || !strings.Contains(string(answer), "git_request_timeout") {
+		t.Fatalf("stalled body = %d %s, want 408 git_request_timeout", response.StatusCode, answer)
+	}
+	h.waitForBufferedFilesGone()
+	waitFor(t, func() bool { return len(h.service.bodies.slots) == 0 }, "stalled body leaked a buffer slot")
+}
+
+// A body that keeps trickling bytes still cannot hold a slot beyond the whole-transfer bound, so
+// progress alone is not a way to keep capacity.
+func TestSlowChunkedBodyIsBoundedByTotalTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.service.bodies.idle = 5 * time.Second
+	h.service.bodies.total = 500 * time.Millisecond
+	h.grant("deliver-slow")
+	conn := h.rawChunkedPost("deliver-slow", "receive-pack", []byte("first chunk"))
+	t.Cleanup(func() { _ = conn.Close() })
+	h.waitForBufferedFiles()
+	// Keep sending well inside the idle bound: only the whole-transfer bound can end this request.
+	go func() {
+		chunk := chunkFrame([]byte(strings.Repeat("m", 512)))
+		for {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	response := h.readResponse(conn)
+	defer response.Body.Close()
+	answer, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusRequestTimeout || !strings.Contains(string(answer), "git_request_timeout") {
+		t.Fatalf("slow body = %d %s, want 408 git_request_timeout", response.StatusCode, answer)
+	}
+	h.waitForBufferedFilesGone()
+	waitFor(t, func() bool { return len(h.service.bodies.slots) == 0 }, "slow body leaked a buffer slot")
 }
 
 // An HTTP/2 body without a declared length is streamed to http-backend exactly as before: it is
@@ -442,5 +524,119 @@ func TestBufferedChunkedBodyReachesCGIWithKnownLength(t *testing.T) {
 	}
 	if files := h.bufferedFiles(); len(files) != 0 {
 		t.Fatalf("buffered files remained after the request: %v", files)
+	}
+}
+
+// A chunked body that keeps making progress is buffered to the end, however long it takes inside
+// the whole-transfer bound: the read deadline moves with every read.
+func TestProgressingChunkedBodyIsBufferedToTheEnd(t *testing.T) {
+	h := newHarness(t)
+	h.service.bodies.idle = 300 * time.Millisecond
+	h.service.bodies.total = time.Minute
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.options.GitProgram = program
+	record := filepath.Join(t.TempDir(), "cgi.json")
+	h.grant("deliver-progressing")
+	body := strings.Repeat("slow request body ", 2048)
+	step := 1024
+	conn := h.rawChunkedPost("deliver-progressing", "receive-pack", []byte(body[:step]), [2]string{cgiRecordHeader, record})
+	t.Cleanup(func() { _ = conn.Close() })
+	h.waitForBufferedFiles()
+	// Each pause is inside the idle bound; together they are longer than it.
+	for offset := step; offset < len(body); offset += step {
+		time.Sleep(h.service.bodies.idle / 2)
+		if _, err := conn.Write(chunkFrame([]byte(body[offset : offset+step]))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write([]byte("0\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	response := h.readResponse(conn)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		answer, _ := io.ReadAll(response.Body)
+		t.Fatalf("progressing body = %d %s, want 200", response.StatusCode, answer)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("the CGI child recorded nothing: %v", err)
+	}
+	var got struct {
+		ContentLength string
+		Stdin         []byte
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ContentLength != strconv.Itoa(len(body)) || string(got.Stdin) != body {
+		t.Fatalf("http-backend received CONTENT_LENGTH %q and %d bytes, want %d and the whole body", got.ContentLength, len(got.Stdin), len(body))
+	}
+	h.waitForBufferedFilesGone()
+	if len(h.service.bodies.slots) != 0 {
+		t.Fatalf("progressing body leaked a buffer slot: %d in use", len(h.service.bodies.slots))
+	}
+}
+
+// failingWriter stands for a temporary file that cannot be written, as a full disk does.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
+// A storage failure while buffering is reported as such, not as an unreadable request.
+func TestCopyReportsStorageFailure(t *testing.T) {
+	bodies := &bufferedRequestBodies{limit: 1 << 20, idle: time.Second, total: time.Minute}
+	var failure error
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, failure = bodies.copy(w, r, failingWriter{})
+	}))
+	defer server.Close()
+	request, err := http.NewRequest(http.MethodPost, server.URL, struct{ io.Reader }{strings.NewReader("body")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.TransferEncoding = []string{"chunked"}
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var writeErr *bodyWriteError
+	if !errors.As(failure, &writeErr) {
+		t.Fatalf("buffering failure = %v, want a storage failure", failure)
+	}
+	status, code, ok := bufferedBodyAnswer(failure, false)
+	if status != http.StatusServiceUnavailable || code != "git_service_unavailable" || !ok {
+		t.Fatalf("storage failure answers %d %s (answered %t), want 503 git_service_unavailable", status, code, ok)
+	}
+}
+
+// Every way buffering can fail maps to the documented answer; a client that is already gone gets
+// none.
+func TestBufferedBodyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		clientGone bool
+		status     int
+		code       string
+		ok         bool
+	}{
+		{"over the limit", &http.MaxBytesError{Limit: 1}, false, http.StatusRequestEntityTooLarge, "git_request_too_large", true},
+		{"storage failure", &bodyWriteError{err: errors.New("no space left on device")}, false, http.StatusServiceUnavailable, "git_service_unavailable", true},
+		{"unbounded reads", fmt.Errorf("%w: %v", errReadDeadlineUnsupported, errors.New("not supported")), false, http.StatusServiceUnavailable, "git_service_unavailable", true},
+		{"read deadline", &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, false, http.StatusRequestTimeout, "git_request_timeout", true},
+		{"malformed transfer", io.ErrUnexpectedEOF, false, http.StatusBadRequest, "git_request_unreadable", true},
+		{"client gone", io.ErrUnexpectedEOF, true, 0, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, code, ok := bufferedBodyAnswer(tc.err, tc.clientGone)
+			if status != tc.status || code != tc.code || ok != tc.ok {
+				t.Fatalf("answer = %d %q (answered %t), want %d %q (answered %t)", status, code, ok, tc.status, tc.code, tc.ok)
+			}
+		})
 	}
 }

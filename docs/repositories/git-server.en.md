@@ -66,9 +66,10 @@ When a `POST git-upload-pack` or `POST git-receive-pack` request body travels wi
 HTTP/1.1 (Git's default once the body exceeds `http.postBuffer`), `net/http/cgi` refuses it, so the Git Server buffers it
 to a private temporary file before handing `git http-backend` a known `CONTENT_LENGTH`. An HTTP/2 body without a
 `Content-Length` is never buffered and streams through unchanged. A buffered body over 256 MiB returns `413`
-(`git_request_too_large`); exhausted buffering capacity (4 concurrent bodies) or unavailable buffering returns `503`
-(`git_service_unavailable`). Authorization still runs before buffering, and the temporary file is removed when the request
-finishes, is interrupted or fails.
+(`git_request_too_large`); exhausted buffering capacity (4 concurrent bodies), unavailable buffering or a temporary file
+that cannot be written returns `503` (`git_service_unavailable`); buffering that makes no progress for 60 seconds or
+takes longer than 30 minutes in all returns `408` (`git_request_timeout`). Authorization still runs before buffering, and
+the temporary file is removed when the request finishes, is interrupted or fails.
 
 **Grants for Agent session and delivery executions.** The execution must belong to this runtime, be unfinished and not
 force-stopped; the runtime must be at its current generation and ready, and the Project `active`; the

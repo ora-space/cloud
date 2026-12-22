@@ -51,8 +51,9 @@ Node 工作。
 `POST git-upload-pack` 与 `POST git-receive-pack` 的请求体在 HTTP/1.1 上以 `Transfer-Encoding: chunked` 发送时（Git
 默认在请求体超过 `http.postBuffer` 时这样发送），`net/http/cgi` 会拒绝它，因此 Git Server 先把它缓冲到私有临时文件，
 再把确定的 `CONTENT_LENGTH` 交给 `git http-backend`；HTTP/2 上未声明长度的请求体不缓冲，原样流式转发。单个缓冲请求体
-超过 256 MiB 返回 `413`（`git_request_too_large`），同时缓冲的名额（4 个）用尽或缓冲不可用返回 `503`
-（`git_service_unavailable`）；授权仍在缓冲之前判定，临时文件在请求结束、中断或失败时删除。
+超过 256 MiB 返回 `413`（`git_request_too_large`），同时缓冲的名额（4 个）用尽、缓冲不可用或临时文件写入失败返回
+`503`（`git_service_unavailable`），缓冲期间 60 秒没有进展或整体超过 30 分钟返回 `408`（`git_request_timeout`）；
+授权仍在缓冲之前判定，临时文件在请求结束、中断或失败时删除。
 
 **Agent 会话与交付执行的授权。** 执行必须属于这个运行时、未结束、未被强停，运行时处于当前代次且就绪，Project 处于 `active`；触发运行的
 用户仍然能使用这个运行时；当前 Node 就是执行的目标 Node，运行时控制处于该运行的 `maintenance` 且已确认绑定到这个沙盒。在此
