@@ -62,6 +62,14 @@ grant: the whole Project repository may be read, plus the refs or prefixes that 
 with the rule fixed by its namespace. The repository is the isolation boundary, so reads hide no ref
 inside it.
 
+When a `POST git-upload-pack` or `POST git-receive-pack` request body declares no length
+(`Transfer-Encoding: chunked` over HTTP/1.1, or HTTP/2 without a `Content-Length`; Git's default
+once the body exceeds `http.postBuffer`), the Git Server buffers it to a private temporary file
+before handing it to `git http-backend`. A body over 256 MiB returns `413` (`git_request_too_large`);
+exhausted buffering capacity (4 concurrent bodies) or unavailable buffering returns `503`
+(`git_service_unavailable`). Authorization still runs before buffering, and the temporary file is
+removed when the request finishes, is interrupted or fails.
+
 **Grants for Agent session and delivery executions.** The execution must belong to this runtime, be unfinished and not
 force-stopped; the runtime must be at its current generation and ready, and the Project `active`; the
 user who triggered the run must still be able to use the runtime; the current Node must be the

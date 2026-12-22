@@ -11,6 +11,7 @@ Serves Project repositories (`/{tenantId}/{projectId}.git`) over smart HTTP only
 | `scope.go` | `RuntimeScope` accepts only the `git-access` SPIFFE purpose; `RequireExecutor` accepts only `spiffe://ora.local/repo-executor` |
 | `repository.go` | The four smart HTTP endpoints, canonical IDs, repository creation on first authorized write (staged then renamed), ref reads by exact name or prefix |
 | `service.go` | Per-request authorization on both repository listeners (each accepts exactly one context header), per-listener repository configuration, `git http-backend` via CGI, the ref query and health |
+| `request_body.go` | Private temporary-file buffering for request bodies without a declared length (HTTP/1.1 chunked or HTTP/2 without Content-Length): per-request and concurrency caps, cleanup after completion or interruption |
 | `rules.go` | Per-namespace write rules: create-only, fast-forward, tracking-cas |
 | `hook.go` | One-time push tokens, the private Unix-socket hook channel and the `RunPreReceive` hook body |
 
@@ -43,6 +44,15 @@ older repository cannot weaken them. The repository listener keeps
 `receive.denyNonFastForwards=true`; the service repository listener turns it off so a tracking ref can
 follow an external force-push, and the hook still refuses non-fast-forwards in every other namespace.
 Both keep `receive.denyDeletes=true`. Object transfer and hooks never hold a database transaction.
+
+When a `POST git-upload-pack` or `POST git-receive-pack` body exceeds the Git client's own buffer
+(`http.postBuffer`, 1 MiB by default), Git sends it with unknown length (`Transfer-Encoding: chunked`
+over HTTP/1.1, or no `Content-Length` over HTTP/2), and `net/http/cgi` rejects chunked requests with
+`400`. The Git Server therefore buffers such a body in a private temporary file under its runtime
+directory and hands `git http-backend` a known length. One body is capped at 256 MiB and at most 4
+are buffered at once; exceeding them returns `413` (`git_request_too_large`) and `503`
+(`git_service_unavailable`). The temporary file is removed and its slot released when the request
+finishes, is interrupted or fails. Authorization still runs before buffering.
 
 The ref query is read-only and only for Cloud's pinned identity: `?ref=` returns the commit of one ref
 in any namespace; `?prefix=` lists the refs and commits inside one namespace instance (the deliveries,

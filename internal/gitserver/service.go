@@ -61,6 +61,7 @@ type Service struct {
 	options  Options
 	repos    *repositories
 	pushes   *pushes
+	bodies   *bufferedRequestBodies
 	runtime  string
 	hooks    string
 	listener net.Listener
@@ -116,8 +117,14 @@ func New(input *Options) (*Service, error) {
 		_ = os.RemoveAll(runtime)
 		return nil, errors.New("git server hook channel unavailable")
 	}
+	bodies, err := newBufferedRequestBodies(runtime)
+	if err != nil {
+		_ = listener.Close()
+		_ = os.RemoveAll(runtime)
+		return nil, errors.New("git server request body directory unavailable")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Service{options: o, repos: &repositories{root: o.RepositoryRoot, git: o.GitProgram}, pushes: &pushes{active: map[string]push{}}, runtime: runtime, hooks: hooks, listener: listener, cancel: cancel}
+	s := &Service{options: o, repos: &repositories{root: o.RepositoryRoot, git: o.GitProgram}, pushes: &pushes{active: map[string]push{}}, bodies: bodies, runtime: runtime, hooks: hooks, listener: listener, cancel: cancel}
 	s.done.Add(1)
 	go func() {
 		defer s.done.Done()
@@ -254,6 +261,19 @@ func (s *Service) serveRepository(w http.ResponseWriter, r *http.Request, on lis
 	backend := &cgi.Handler{Path: s.options.GitProgram, Args: []string{"http-backend"}, Root: "/", Env: env, Stderr: io.Discard, Logger: log.New(io.Discard, "", 0)}
 	forwarded := r.Clone(r.Context())
 	forwarded.URL.Path, forwarded.URL.RawPath = request.relativePath()+suffix(request.endpoint), ""
+	// A body whose length the client did not declare (HTTP/1.1 chunked, or HTTP/2 without a
+	// Content-Length) cannot be handed to net/http/cgi: it rejects chunked requests with 400 and
+	// otherwise runs http-backend without CONTENT_LENGTH. Buffer it to a private file first.
+	if request.endpoint.streamsBody() && r.ContentLength < 0 {
+		body, ok := s.bodies.buffer(w, forwarded)
+		if !ok {
+			return
+		}
+		defer body.release()
+		forwarded.Body = body.file
+		forwarded.ContentLength = body.size
+		forwarded.TransferEncoding = nil
+	}
 	backend.ServeHTTP(w, forwarded)
 }
 

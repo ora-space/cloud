@@ -25,6 +25,9 @@ const (
 
 func (e endpoint) writes() bool { return e == advertiseReceivePack || e == receivePack }
 
+// streamsBody reports whether the client sends a request body with the endpoint.
+func (e endpoint) streamsBody() bool { return e == uploadPack || e == receivePack }
+
 // repositoryRequest is a parsed and validated smart HTTP request path.
 type repositoryRequest struct {
 	tenantID, projectID string
