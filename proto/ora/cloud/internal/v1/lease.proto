@@ -11,6 +11,7 @@ service ControllerLeaseService {
   // Takes the lease when it is free or expired, or confirms it for the same Controller process
   // instance that already holds it. A valid lease held by any other process fails with
   // FAILED_PRECONDITION (LEASE_HELD), even when it declares the same ControllerId.
+  // Callers omitting x-ora-controller-instance use the empty instance.
   rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
   // Extends the caller's valid lease; a stale epoch fails with FAILED_PRECONDITION (STALE_CONTROLLER).
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);

@@ -35495,7 +35495,7 @@
     },
     "/internal/v1/controller-lease/acquire": {
       "post": {
-        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.",
+        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.",
         "operationId": "post_internal_v1_controller-lease_acquire",
         "requestBody": {
           "content": {
@@ -35614,7 +35614,7 @@
     },
     "/internal/v1/controller-lease/release": {
       "post": {
-        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.",
+        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.",
         "operationId": "post_internal_v1_controller-lease_release",
         "requestBody": {
           "content": {
@@ -35742,7 +35742,7 @@
     },
     "/internal/v1/controller-lease/renew": {
       "post": {
-        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.",
+        "description": "Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.",
         "operationId": "post_internal_v1_controller-lease_renew",
         "requestBody": {
           "content": {

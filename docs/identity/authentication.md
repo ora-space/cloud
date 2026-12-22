@@ -96,6 +96,8 @@ Controller 只主动拨出到 Cloud 的控制监听（`control.grpc_addr`），�
   缺省为空）。同一个 `ControllerId` 可以由多个进程声明（滚动重启或接管尝试），租约因此同时绑定
   `ControllerId` 与实例标识：只有持有当前租约的同一进程能确认或续期，别的进程即使声明同一
   `ControllerId` 也会得到 `lease_held` / `stale_controller`。实例标识只约束租约资格，不改变服务认证。
+  省略该 metadata 的调用按空实例处理，与升级前行为相同；进程级围栏需要 Cloud 支持实例校验，
+  且各 Controller 进程每次调用都携带各自的实例标识。
 
 服务身份只证明"这是可信的 Controller"，不代替运行时的使用权限、独占会话或各类代次校验（见
 [运行时控制](../runtime/runtime-control.md)）。`controlgrpc.NewDevelopment` 只用于进程内测试，不校验证书，

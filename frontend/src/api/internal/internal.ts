@@ -189,7 +189,7 @@ export const usePostInternalV1Admissions = <TError = ErrorType<Error>,
       return useMutation(getPostInternalV1AdmissionsMutationOptions(options), queryClient);
     }
     /**
- * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.
+ * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.
  * @summary lease acquire
  */
 export const postInternalV1ControllerLeaseAcquire = (
@@ -257,7 +257,7 @@ export const usePostInternalV1ControllerLeaseAcquire = <TError = ErrorType<Error
       return useMutation(getPostInternalV1ControllerLeaseAcquireMutationOptions(options), queryClient);
     }
     /**
- * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.
+ * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.
  * @summary lease release
  */
 export const postInternalV1ControllerLeaseRelease = (
@@ -325,7 +325,7 @@ export const usePostInternalV1ControllerLeaseRelease = <TError = ErrorType<Error
       return useMutation(getPostInternalV1ControllerLeaseReleaseMutationOptions(options), queryClient);
     }
     /**
- * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch, active same-holder acquisition returns current lease. Release and renew require exact live holder+epoch.
+ * Controller subject is holderId. Global lease lasts 30 seconds using PostgreSQL clock_timestamp(); renew every 10 seconds. Expired acquisition increments epoch. While active, acquisition returns the current lease only for the same holder and the same process instance (x-ora-controller-instance metadata; absent means the empty instance); any other process receives lease_held. Release and renew require exact live holder+instance+epoch.
  * @summary lease renew
  */
 export const postInternalV1ControllerLeaseRenew = (

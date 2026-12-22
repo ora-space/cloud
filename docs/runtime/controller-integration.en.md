@@ -41,6 +41,13 @@ The whole deployment has one global coordination lease (`ControllerLeaseService`
   still valid, only the same Controller process instance (same `ControllerId` and
   `x-ora-controller-instance`) repeating the call confirms it; any other process receives
   `lease_held`. Two processes declaring one `ControllerId` therefore never share an epoch.
+- **Waiting after a restart**: when one `ControllerId` moves to a new process and the old process did
+  not release the lease, the new process receives `lease_held` and waits at most 30 seconds for the
+  old lease to expire; a normal shutdown calls `ReleaseLease`, so the new process need not wait.
+  Calls that omit `x-ora-controller-instance` use the empty instance, so with only Cloud upgraded,
+  old processes declaring one `ControllerId` still confirm the same active epoch as before;
+  process-level fencing requires Cloud to validate instances and every Controller process to carry
+  its own instance on each call.
 - `RenewLease` extends it by 30 seconds; the convention is to renew every 10 seconds. `ReleaseLease`
   expires it immediately. Expiry is judged by the database clock.
 - **The epoch is the fencing token for every write.** Claims, registrations, advances, effect plans,

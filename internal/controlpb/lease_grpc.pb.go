@@ -35,6 +35,7 @@ type ControllerLeaseServiceClient interface {
 	// Takes the lease when it is free or expired, or confirms it for the same Controller process
 	// instance that already holds it. A valid lease held by any other process fails with
 	// FAILED_PRECONDITION (LEASE_HELD), even when it declares the same ControllerId.
+	// Callers omitting x-ora-controller-instance use the empty instance.
 	AcquireLease(ctx context.Context, in *AcquireLeaseRequest, opts ...grpc.CallOption) (*AcquireLeaseResponse, error)
 	// Extends the caller's valid lease; a stale epoch fails with FAILED_PRECONDITION (STALE_CONTROLLER).
 	RenewLease(ctx context.Context, in *RenewLeaseRequest, opts ...grpc.CallOption) (*RenewLeaseResponse, error)
@@ -91,6 +92,7 @@ type ControllerLeaseServiceServer interface {
 	// Takes the lease when it is free or expired, or confirms it for the same Controller process
 	// instance that already holds it. A valid lease held by any other process fails with
 	// FAILED_PRECONDITION (LEASE_HELD), even when it declares the same ControllerId.
+	// Callers omitting x-ora-controller-instance use the empty instance.
 	AcquireLease(context.Context, *AcquireLeaseRequest) (*AcquireLeaseResponse, error)
 	// Extends the caller's valid lease; a stale epoch fails with FAILED_PRECONDITION (STALE_CONTROLLER).
 	RenewLease(context.Context, *RenewLeaseRequest) (*RenewLeaseResponse, error)

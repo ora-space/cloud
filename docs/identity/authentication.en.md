@@ -110,6 +110,9 @@ with mutual authentication only:
   the instance together: only the same process that holds the current lease can confirm or renew it,
   while another process declaring the same `ControllerId` receives `lease_held` or `stale_controller`.
   The instance value constrains lease eligibility only and changes no service authentication.
+  Calls omitting this metadata use the empty instance and behave as before the upgrade;
+  process-level fencing requires Cloud to validate instances and every Controller process to carry
+  its own instance on each call.
 
 The service identity only proves "this is the trusted Controller". It does not stand in for runtime
 use permissions, exclusive sessions or the various generation checks (see

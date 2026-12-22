@@ -32,6 +32,7 @@ internal/core  Store.Control             与其他入口共用的业务事务
 整个部署只有一个全局协调租约（`ControllerLeaseService`）：
 
 - `AcquireLease`：租约空闲或已过期时取得，**epoch 加一**；仍有效时，只有持有它的同一 Controller 进程实例（同一 `ControllerId` 与 `x-ora-controller-instance`）重复取得才是确认，其他进程一律返回 `lease_held`。同一 `ControllerId` 的两个进程因此不会共享同一个 epoch。
+- **重启后的等待**：同一 `ControllerId` 换进程后，如果旧进程没有释放租约，新进程的取得会收到 `lease_held`，最长等 30 秒直到旧租约过期；正常关闭会先 `ReleaseLease`，新进程不必等待。省略 `x-ora-controller-instance` 的调用按空实例处理，所以只升级 Cloud 时同一 `ControllerId` 的旧进程之间仍按旧行为确认同一有效 epoch；进程级围栏要求 Cloud 支持实例校验，且各 Controller 进程每次调用都携带各自的实例标识。
 - `RenewLease` 延长 30 秒；约定每 10 秒续一次。`ReleaseLease` 立即让租约过期。过期由数据库时钟判定。
 - **epoch 是所有写操作的 fencing token。** 领取、登记、推进、计划 effect、取得许可等写入都校验调用方持有当前租约（同一 `ControllerId` 与进程实例）且 epoch 一致，
   否则返回 `stale_controller`。被新持有者取代的旧 Controller 即使还活着，它的每次写入也会失败。

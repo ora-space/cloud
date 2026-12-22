@@ -6,7 +6,7 @@ SQL is embedded in the binary through `embed.FS` in `core/store.go`. `Store.Migr
 
 ## File index
 
-There are currently 77 SQL files.
+There are currently 78 SQL files.
 
 | SQL file | Schema change |
 |---|---|

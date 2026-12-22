@@ -6,7 +6,7 @@ SQL 通过 `core/store.go` 的 `embed.FS` 编入二进制。`Store.Migrate` 在�
 
 ## 文件索引
 
-当前共 77 个 SQL 文件。
+当前共 78 个 SQL 文件。
 
 | SQL 文件 | schema 变化 |
 |---|---|
