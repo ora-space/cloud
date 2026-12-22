@@ -261,10 +261,21 @@ func (s *Service) serveRepository(w http.ResponseWriter, r *http.Request, on lis
 	backend := &cgi.Handler{Path: s.options.GitProgram, Args: []string{"http-backend"}, Root: "/", Env: env, Stderr: io.Discard, Logger: log.New(io.Discard, "", 0)}
 	forwarded := r.Clone(r.Context())
 	forwarded.URL.Path, forwarded.URL.RawPath = request.relativePath()+suffix(request.endpoint), ""
-	// A body whose length the client did not declare (HTTP/1.1 chunked, or HTTP/2 without a
-	// Content-Length) cannot be handed to net/http/cgi: it rejects chunked requests with 400 and
-	// otherwise runs http-backend without CONTENT_LENGTH. Buffer it to a private file first.
-	if request.endpoint.streamsBody() && r.ContentLength < 0 {
+	// One record per request that carries a body: which protocol it arrived on and whether the
+	// body was chunked. A push that stalls in the field leaves this behind, which is what tells a
+	// later diagnosis which path it took.
+	if request.endpoint.streamsBody() {
+		s.options.Logger.Info("git repository request",
+			zap.String("endpoint", strings.TrimPrefix(suffix(request.endpoint), "/")),
+			zap.String("proto", r.Proto),
+			zap.Int64("contentLength", r.ContentLength),
+			zap.Bool("chunked", chunkedBody(r)))
+	}
+	// net/http/cgi refuses an HTTP/1.1 chunked request body with 400, and Git sends a body above
+	// http.postBuffer (1 MiB by default) that way. Buffer it to a private file so http-backend
+	// gets a known CONTENT_LENGTH. A body without a declared length on any other protocol (HTTP/2)
+	// streams through unchanged: CGI hands it to http-backend on stdin, which already works.
+	if request.endpoint.streamsBody() && chunkedBody(r) {
 		body, ok := s.bodies.buffer(w, forwarded)
 		if !ok {
 			return

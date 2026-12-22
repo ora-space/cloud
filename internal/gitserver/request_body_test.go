@@ -3,19 +3,31 @@ package gitserver
 import (
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/wanglongan587/cloud/internal/core"
 )
+
+// cgiRecordHeader names the file the test binary writes when it stands in for git http-backend.
+const cgiRecordHeader = "X-Ora-Test-Record"
+
+// cgiRecordEnv is the CGI child's view of cgiRecordHeader.
+const cgiRecordEnv = "HTTP_X_ORA_TEST_RECORD"
 
 // incompressibleBytes returns size deterministic pseudo-random bytes. Git cannot compress them, so
 // a commit carrying them makes the push body exceed Git's default 1 MiB http.postBuffer.
@@ -113,6 +125,30 @@ func (h *harness) rawChunkedPost(execution, service string, partial []byte) *tls
 	return conn
 }
 
+// recordCGI stands in for git http-backend: it writes what the CGI child received to the file the
+// cgiRecordHeader named, then answers like a successful smart HTTP response.
+func recordCGI() {
+	body, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(1)
+	}
+	record, err := json.Marshal(map[string]any{
+		"contentLength":    os.Getenv("CONTENT_LENGTH"),
+		"transferEncoding": os.Getenv("HTTP_TRANSFER_ENCODING"),
+		"contentType":      os.Getenv("CONTENT_TYPE"),
+		"requestMethod":    os.Getenv("REQUEST_METHOD"),
+		"pathInfo":         os.Getenv("PATH_INFO"),
+		"stdin":            body,
+	})
+	if err != nil {
+		os.Exit(1)
+	}
+	if err := os.WriteFile(os.Getenv(cgiRecordEnv), record, 0o600); err != nil {
+		os.Exit(1)
+	}
+	fmt.Print("Status: 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\n\r\n")
+}
+
 // A push above Git's default http.postBuffer travels with unknown length; the Git Server must
 // buffer it and still enforce the pre-receive rules on what arrives.
 func TestLargePushWithUnknownLengthBodySucceeds(t *testing.T) {
@@ -156,7 +192,7 @@ func pktLine(line string) string {
 
 // chunkedPost sends a raw chunked POST to one smart HTTP service endpoint with the sandbox identity
 // and returns the status, Content-Type and body of the answer.
-func (h *harness) chunkedPost(execution, service, body string) (int, string, string, error) {
+func (h *harness) chunkedPost(execution, service, body string, headers ...[2]string) (int, string, string, error) {
 	h.t.Helper()
 	request, err := http.NewRequest(http.MethodPost, h.url()+"/git-"+service, struct{ io.Reader }{strings.NewReader(body)})
 	if err != nil {
@@ -166,6 +202,9 @@ func (h *harness) chunkedPost(execution, service, body string) (int, string, str
 	request.Header.Set("Content-Type", "application/x-git-"+service+"-request")
 	request.Header.Set("Accept", "application/x-git-"+service+"-result")
 	request.Header.Set(ExecutionHeader, execution)
+	for _, header := range headers {
+		request.Header.Set(header[0], header[1])
+	}
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: h.pki.pool, Certificates: []tls.Certificate{h.sandbox.pair}}}}
 	defer client.CloseIdleConnections()
 	response, err := client.Do(request)
@@ -298,5 +337,110 @@ func TestBufferedBodyConcurrencyIsBounded(t *testing.T) {
 	}
 	if got := h.remoteRef(ref); got != head {
 		t.Fatalf("delivery ref = %q, want %q", got, head)
+	}
+}
+
+// An HTTP/2 body without a declared length is streamed to http-backend exactly as before: it is
+// never buffered, so the buffering limit and slots do not apply to it.
+func TestHTTP2UnknownLengthBodyStreamsWithoutBuffering(t *testing.T) {
+	h := newHarness(t)
+	// A limit far below the push: buffering this body would answer 413.
+	h.service.bodies.limit = 256 << 10
+	observed, logs := observer.New(zapcore.InfoLevel)
+	h.service.options.Logger = zap.New(observed)
+	repoTLS, err := h.config.RepositoryTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := httptest.NewUnstartedServer(http.HandlerFunc(h.service.RepositoryHandler))
+	h2.TLS = repoTLS
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	ref := h.grant("deliver-h2")
+	dir, _ := h.checkout(1)
+	head := h.commitIncompressible(dir, "bundle.bin", 1536<<10)
+	url := h2.URL + "/" + h.tenant + "/" + h.project + ".git"
+	out, err := h.git(dir, h.sandbox, "deliver-h2", "-c", "http.version=HTTP/2", "push", "--porcelain", url, "HEAD:"+ref)
+	if err != nil {
+		t.Fatalf("HTTP/2 push failed: %v\n%s", err, out)
+	}
+	if got := h.remoteRef(ref); got != head {
+		t.Fatalf("delivery ref = %q, want %q", got, head)
+	}
+	if files := h.bufferedFiles(); len(files) != 0 {
+		t.Fatalf("HTTP/2 push buffered a body: %v", files)
+	}
+	if len(h.service.bodies.slots) != 0 {
+		t.Fatalf("HTTP/2 push took a buffer slot: %d in use", len(h.service.bodies.slots))
+	}
+	// The request record says which path it took, which is what a field diagnosis reads.
+	entries := logs.FilterMessage("git repository request").All()
+	if len(entries) == 0 {
+		t.Fatal("the push left no request record")
+	}
+	unknown := 0
+	for _, entry := range entries {
+		fields := entry.ContextMap()
+		if fields["proto"] != "HTTP/2.0" || fields["chunked"] != false || fields["endpoint"] != "git-receive-pack" {
+			t.Fatalf("request record = %v, want HTTP/2.0, not chunked, git-receive-pack", fields)
+		}
+		if fields["contentLength"] == int64(-1) {
+			unknown++
+		}
+	}
+	if unknown == 0 {
+		t.Fatalf("no HTTP/2 request carried a body of unknown length: %v", entries)
+	}
+}
+
+// A buffered body reaches http-backend with a known CONTENT_LENGTH, the bytes the client sent and
+// no transfer encoding; without the length the CGI child would run http-backend without one.
+func TestBufferedChunkedBodyReachesCGIWithKnownLength(t *testing.T) {
+	h := newHarness(t)
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.options.GitProgram = program
+	record := filepath.Join(t.TempDir(), "cgi.json")
+	h.grant("deliver-recorded")
+	body := strings.Repeat("recorded request body ", 1024)
+	status, _, answer, err := h.chunkedPost("deliver-recorded", "receive-pack", body, [2]string{cgiRecordHeader, record})
+	if err != nil {
+		t.Fatalf("recorded chunked request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("recorded chunked request status = %d: %s", status, answer)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("the CGI child recorded nothing: %v", err)
+	}
+	var got struct {
+		ContentLength    string
+		TransferEncoding string
+		ContentType      string
+		RequestMethod    string
+		PathInfo         string
+		Stdin            []byte
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ContentLength != strconv.Itoa(len(body)) {
+		t.Fatalf("CONTENT_LENGTH = %q, want %d", got.ContentLength, len(body))
+	}
+	if got.TransferEncoding != "" {
+		t.Fatalf("HTTP_TRANSFER_ENCODING = %q, want none", got.TransferEncoding)
+	}
+	if string(got.Stdin) != body {
+		t.Fatalf("stdin carried %d bytes, want the %d the client sent", len(got.Stdin), len(body))
+	}
+	if got.RequestMethod != http.MethodPost || !strings.HasSuffix(got.PathInfo, "/git-receive-pack") {
+		t.Fatalf("CGI request = %s %s, want POST .../git-receive-pack", got.RequestMethod, got.PathInfo)
+	}
+	if files := h.bufferedFiles(); len(files) != 0 {
+		t.Fatalf("buffered files remained after the request: %v", files)
 	}
 }

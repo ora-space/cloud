@@ -11,7 +11,7 @@
 | `scope.go` | `RuntimeScope` 只接受 `git-access` 用途的 SPIFFE 身份；`RequireExecutor` 只接受 `spiffe://ora.local/repo-executor` |
 | `repository.go` | smart HTTP 的四个端点、规范 ID、首次获授权写入时建仓（先暂存再 rename）、按精确名称或前缀读取 ref |
 | `service.go` | 两个仓库监听的逐请求授权（各自只认一个上下文头）、按监听注入仓库配置、经 CGI 调用 `git http-backend`、ref 查询与健康检查 |
-| `request_body.go` | 未声明长度的请求体（HTTP/1.1 chunked 或 HTTP/2 无 Content-Length）的私有临时文件缓冲：单请求与并发上限、结束或中断后清理 |
+| `request_body.go` | HTTP/1.1 chunked 请求体的私有临时文件缓冲：单请求与并发上限、结束或中断后清理 |
 | `rules.go` | 按 namespace 执行写入规则：create-only、fast-forward、tracking-cas |
 | `hook.go` | 一次性推送令牌、私有 Unix socket hook 通道与 `RunPreReceive` hook 主体 |
 
@@ -39,10 +39,12 @@ force-push，其余 namespace 的非快进仍由 hook 拒绝。两个监听都�
 数据库事务。
 
 Git 客户端在请求体超过自身缓冲（`http.postBuffer`，默认 1 MiB）时以未知长度发送 `POST git-upload-pack` 或
-`POST git-receive-pack`（HTTP/1.1 为 `Transfer-Encoding: chunked`，HTTP/2 没有 `Content-Length`）；`net/http/cgi`
-会直接以 `400` 拒绝 chunked 请求。Git Server 先把这类请求体写入私有运行目录下的临时文件，再把确定的长度交给
-`git http-backend`。单个请求体上限 256 MiB、最多同时缓冲 4 个，超出分别返回 `413`（`git_request_too_large`）与
-`503`（`git_service_unavailable`）；请求结束、被中断或失败时立即删除临时文件并释放名额。授权仍在缓冲之前判定。
+`POST git-receive-pack`；HTTP/1.1 上这是 `Transfer-Encoding: chunked`，`net/http/cgi` 会直接以 `400` 拒绝。Git Server
+先把这类请求体写入私有运行目录下的临时文件，再把确定的 `CONTENT_LENGTH` 交给 `git http-backend`。HTTP/2 上未声明长度
+的请求体不缓冲，仍原样流式交给 `git http-backend`（CGI 把它接到子进程的标准输入），因此不受这里的任何上限约束。单个
+缓冲请求体上限 256 MiB、最多同时缓冲 4 个，超出分别返回 `413`（`git_request_too_large`）与 `503`
+（`git_service_unavailable`）；请求结束、被中断或失败时立即删除临时文件并释放名额。授权仍在缓冲之前判定。每个带请求体的
+请求记一行日志（协议、是否 chunked），现场排查靠它判断推送走的是哪条路径。
 
 ref 查询只对 Cloud 的固定身份开放，只读：`?ref=` 查询任意 namespace 中一个 ref 指向的提交；`?prefix=` 列出一个
 namespace 实例内（交付、一个 Binding 的全部 / 快照 / 跟踪、一个 Workspace）的 ref 与提交。

@@ -9,19 +9,19 @@ import (
 )
 
 const (
-	// maxBufferedRequestBody bounds one unknown-length request body buffered for git http-backend.
-	// Git streams a push larger than its client-side buffer (http.postBuffer, 1 MiB by default)
-	// without a Content-Length, and Go's CGI handler rejects HTTP/1.1 chunked requests outright.
-	// Buffering the whole body gives http-backend a CONTENT_LENGTH; this cap bounds the temp file.
+	// maxBufferedRequestBody bounds one chunked request body buffered for git http-backend. Git
+	// streams a push larger than its client-side buffer (http.postBuffer, 1 MiB by default) with
+	// Transfer-Encoding: chunked over HTTP/1.1, and Go's CGI handler refuses such a request with
+	// 400. Buffering the whole body gives http-backend a CONTENT_LENGTH; this cap bounds the file.
 	maxBufferedRequestBody int64 = 256 << 20
-	// maxConcurrentBufferedRequests bounds how many unknown-length bodies are buffered at once, so
+	// maxConcurrentBufferedRequests bounds how many chunked bodies are buffered at once, so
 	// the temporary files use at most maxConcurrentBufferedRequests * maxBufferedRequestBody bytes.
 	maxConcurrentBufferedRequests = 4
 )
 
-// bufferedRequestBodies owns the private directory and concurrency slots for request bodies whose
-// length the client did not declare. Each buffered body is a private temporary file removed when the
-// request ends, is interrupted or fails; the directory goes away with the server runtime.
+// bufferedRequestBodies owns the private directory and concurrency slots for chunked request
+// bodies. Each buffered body is a private temporary file removed when the request ends, is
+// interrupted or fails; the directory goes away with the server runtime.
 type bufferedRequestBodies struct {
 	dir   string
 	slots chan struct{}
@@ -51,10 +51,17 @@ func (b *bufferedRequestBody) release() {
 	<-b.bodies.slots
 }
 
-// buffer copies the request body into a temporary file so that git http-backend receives a known
-// CONTENT_LENGTH. It reports whether the body was buffered; on failure it has already answered the
-// request (413 for a body over the limit, 503 for exhausted capacity or storage failure, 400 for a
-// malformed transfer) and released every resource it acquired.
+// chunkedBody reports whether net/http/cgi would refuse this request body: it answers 400 for an
+// HTTP/1.1 chunked request. Any other body without a declared length (HTTP/2) streams through to
+// http-backend on stdin, which is how such a request already succeeds.
+func chunkedBody(r *http.Request) bool {
+	return len(r.TransferEncoding) > 0 && r.TransferEncoding[0] == "chunked"
+}
+
+// buffer copies a chunked request body into a temporary file so that git http-backend receives a
+// known CONTENT_LENGTH. It reports whether the body was buffered; on failure it has already answered
+// the request (413 for a body over the limit, 503 for exhausted capacity or storage failure, 400 for
+// a malformed transfer) and released every resource it acquired.
 func (b *bufferedRequestBodies) buffer(w http.ResponseWriter, r *http.Request) (*bufferedRequestBody, bool) {
 	select {
 	case b.slots <- struct{}{}:
