@@ -41,6 +41,12 @@ func asController(controller string) context.Context {
 	return metadata.AppendToOutgoingContext(context.Background(), controlgrpc.HolderMetadata, controller)
 }
 
+// asControllerInstance also names the Controller process; two processes behind one ControllerId
+// present different instance values.
+func asControllerInstance(controller, instance string) context.Context {
+	return metadata.AppendToOutgoingContext(context.Background(), controlgrpc.HolderMetadata, controller, controlgrpc.InstanceMetadata, instance)
+}
+
 // expectStatus asserts the status code and the ErrorDetail the contract promises together.
 func expectStatus(t *testing.T, err error, code codes.Code, detail controlpb.ErrorCode) {
 	t.Helper()
@@ -102,6 +108,43 @@ func TestControlGRPCLeaseHolderAndFencing(t *testing.T) {
 	}
 	_, e = client.RenewLease(asController("controller-a"), &controlpb.RenewLeaseRequest{Epoch: 1})
 	expect(e, codes.FailedPrecondition, controlpb.ErrorCode_ERROR_CODE_STALE_CONTROLLER)
+}
+
+// A valid lease is confirmed only for the process instance that holds it: another process
+// declaring the same ControllerId cannot adopt the live epoch, and the lease's writes and state
+// change only under the instance that acquired it (circus#345).
+func TestControlGRPCLeaseInstanceSeparatesProcessesWithSameControllerID(t *testing.T) {
+	h := newControlHarness(t)
+	client := controlpb.NewControllerLeaseServiceClient(h.conn)
+	firstProcess := asController("local-controller")
+	secondProcess := asControllerInstance("local-controller", "process-b")
+
+	acquired, e := client.AcquireLease(firstProcess, &controlpb.AcquireLeaseRequest{})
+	must(t, e)
+	if acquired.GetLease().GetEpoch() != 1 {
+		t.Fatalf("first lease = %v; want epoch 1", acquired.GetLease())
+	}
+	confirmed, e := client.AcquireLease(firstProcess, &controlpb.AcquireLeaseRequest{})
+	must(t, e)
+	if confirmed.GetLease().GetEpoch() != 1 {
+		t.Fatalf("same process confirm = %v; want epoch 1", confirmed.GetLease())
+	}
+	_, e = client.AcquireLease(secondProcess, &controlpb.AcquireLeaseRequest{})
+	expectStatus(t, e, codes.FailedPrecondition, controlpb.ErrorCode_ERROR_CODE_LEASE_HELD)
+	_, e = client.RenewLease(secondProcess, &controlpb.RenewLeaseRequest{Epoch: 1})
+	expectStatus(t, e, codes.FailedPrecondition, controlpb.ErrorCode_ERROR_CODE_STALE_CONTROLLER)
+
+	_, e = client.ReleaseLease(firstProcess, &controlpb.ReleaseLeaseRequest{Epoch: 1})
+	must(t, e)
+	taken, e := client.AcquireLease(secondProcess, &controlpb.AcquireLeaseRequest{})
+	must(t, e)
+	if taken.GetLease().GetEpoch() != 2 {
+		t.Fatalf("takeover lease = %v; want epoch 2", taken.GetLease())
+	}
+	_, e = client.RenewLease(firstProcess, &controlpb.RenewLeaseRequest{Epoch: 1})
+	expectStatus(t, e, codes.FailedPrecondition, controlpb.ErrorCode_ERROR_CODE_STALE_CONTROLLER)
+	_, e = client.RenewLease(secondProcess, &controlpb.RenewLeaseRequest{Epoch: 2})
+	must(t, e)
 }
 
 // Watch is an accelerator: it needs the current epoch to open, delivers the hints Cloud publishes,

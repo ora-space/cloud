@@ -102,6 +102,8 @@ There are currently 77 SQL files.
 
 0075 replaces the `UNIQUE(tenant_id, issue_id, creator_user_id, name)` from 0061 with the partial unique index `scheduled_tasks_live_name_uniq` (`WHERE deleted_at IS NULL`): once a scheduled task is deleted, its creator may reuse the name on the same issue, matching how archiving a workflow frees its name. Existing data already satisfies the stricter old constraint, so building the index cannot fail; tombstones and existing rows are not rewritten. Upgrade, replay and the tombstone releasing its name are covered by `TestMigration0075ScheduledTaskLiveNameUpgradeAndReplay`.
 
+0076 adds `instance_id` (text, NOT NULL, default empty string) to `controller_leases`, binding the global lease to a Controller process instance rather than only its `ControllerId`; existing lease rows keep the empty instance and stay renewable without being rewritten. Fresh databases, upgrades, repeated application and the column constraint are covered by `TestMigration0076ControllerLeaseInstanceFreshUpgradeAndReplay`.
+
 - Never edit or rename applied SQL; corrections use new forward migrations. Repeated application skips applied files with matching checksums.
 - `CheckSchema` only reads and rejects missing migrations, checksum mismatches and unknown database versions. Production services do not run DDL; operators migrate through [cloudctl](../../../cmd/cloudctl/README.en.md).
 - Files describe their application-time changes, not the final schema alone. For example, 0017 supersedes 0013's nullable space scope; 0016 retains old storage/worktree records while retiring their steps.

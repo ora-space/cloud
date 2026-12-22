@@ -14,8 +14,11 @@ import (
 // Claims is the only accepted internal identity format. User claims bind the calling service.
 type Claims struct {
 	jwt.RegisteredClaims
-	Kind         string `json:"kind"`
-	Role         string `json:"role,omitempty"`
+	Kind string `json:"kind"`
+	Role string `json:"role,omitempty"`
+	// Instance names the Controller process behind a persistent ControllerId. The global lease binds
+	// to the pair so a replacement process cannot adopt a live holder's epoch.
+	Instance     string `json:"instance,omitempty"`
 	Caller       string `json:"caller,omitempty"`
 	Source       string `json:"source,omitempty"`
 	DisplayName  string `json:"displayName,omitempty"`

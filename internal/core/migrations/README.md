@@ -102,6 +102,8 @@ SQL 通过 `core/store.go` 的 `embed.FS` 编入二进制。`Store.Migrate` 在�
 
 0075 把 0061 的 `UNIQUE(tenant_id, issue_id, creator_user_id, name)` 换成带 `WHERE deleted_at IS NULL` 的部分唯一索引 `scheduled_tasks_live_name_uniq`：删除定时任务后，同一创建者在同一 issue 下可以再用这个名称，与工作流归档后释放名称一致。既有数据已满足更严格的旧约束，建索引不会失败，墓碑和既有行都不改写。升级、重放和墓碑释放名称由 `TestMigration0075ScheduledTaskLiveNameUpgradeAndReplay` 覆盖。
 
+0076 给 `controller_leases` 增加 `instance_id`（text、NOT NULL、默认空串），让全局租约绑定到 Controller 进程实例而不只是 `ControllerId`；既有租约行的空实例保持可续期，不被改写。空库、升级、重复应用和列约束由 `TestMigration0076ControllerLeaseInstanceFreshUpgradeAndReplay` 覆盖。
+
 - 已应用 SQL 不改内容、不改文件名；更正用新的前向迁移。重复应用跳过 checksum 相同的已应用文件。
 - `CheckSchema` 只读检查缺失迁移、checksum 不符和未知数据库版本，发现不一致拒绝启动。生产服务不执行 DDL，运维用 [cloudctl](../../../cmd/cloudctl/README.md) 应用迁移。
 - 文件描述各自应用时的变化，不能单独当成最终 schema。例如 0013 的可空空间归属被 0017 取代；0016 保留旧存储/工作树记录但停用旧步骤。

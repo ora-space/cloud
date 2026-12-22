@@ -92,6 +92,10 @@ Controller 只主动拨出到 Cloud 的控制监听（`control.grpc_addr`），�
   证书的 URI SAN 必须**精确**包含这个 URI，否则返回 `PERMISSION_DENIED controller_certificate_scope`。
 - 每个调用还必须带一个 `x-ora-controller-id` metadata，值必须等于 URI 里的 `<id>`。它成为该调用的
   Controller 主体，用于租约持有者和提交身份的判定；metadata 不能选择另一个服务身份或角色。
+- Controller 进程还可带一个 `x-ora-controller-instance` metadata 声明本次进程的实例标识（每次启动生成，
+  缺省为空）。同一个 `ControllerId` 可以由多个进程声明（滚动重启或接管尝试），租约因此同时绑定
+  `ControllerId` 与实例标识：只有持有当前租约的同一进程能确认或续期，别的进程即使声明同一
+  `ControllerId` 也会得到 `lease_held` / `stale_controller`。实例标识只约束租约资格，不改变服务认证。
 
 服务身份只证明"这是可信的 Controller"，不代替运行时的使用权限、独占会话或各类代次校验（见
 [运行时控制](../runtime/runtime-control.md)）。`controlgrpc.NewDevelopment` 只用于进程内测试，不校验证书，

@@ -31,9 +31,9 @@ internal/core  Store.Control             与其他入口共用的业务事务
 
 整个部署只有一个全局协调租约（`ControllerLeaseService`）：
 
-- `AcquireLease`：租约空闲或已过期时取得，**epoch 加一**；仍有效且由别人持有时返回 `lease_held`。持有者重复取得只是确认。
+- `AcquireLease`：租约空闲或已过期时取得，**epoch 加一**；仍有效时，只有持有它的同一 Controller 进程实例（同一 `ControllerId` 与 `x-ora-controller-instance`）重复取得才是确认，其他进程一律返回 `lease_held`。同一 `ControllerId` 的两个进程因此不会共享同一个 epoch。
 - `RenewLease` 延长 30 秒；约定每 10 秒续一次。`ReleaseLease` 立即让租约过期。过期由数据库时钟判定。
-- **epoch 是所有写操作的 fencing token。** 领取、登记、推进、计划 effect、取得许可等写入都校验调用方持有当前租约且 epoch 一致，
+- **epoch 是所有写操作的 fencing token。** 领取、登记、推进、计划 effect、取得许可等写入都校验调用方持有当前租约（同一 `ControllerId` 与进程实例）且 epoch 一致，
   否则返回 `stale_controller`。被新持有者取代的旧 Controller 即使还活着，它的每次写入也会失败。
 - 恢复读取（`GetDispatch`、`ListPendingDispatches`）不要求租约：接替者需要先找到原来的执行，才能决定接下来做什么，读取本身
   不会改变任何归属。

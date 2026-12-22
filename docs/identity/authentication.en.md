@@ -104,6 +104,12 @@ with mutual authentication only:
 - Every call must also carry one `x-ora-controller-id` metadata value equal to the `<id>` in the URI.
   It becomes the Controller principal for that call, used for lease holding and submission identity;
   metadata can select neither another service identity nor another role.
+- A Controller process may also declare its own process instance in one `x-ora-controller-instance`
+  metadata value (generated per start; empty when absent). One `ControllerId` can be declared by more
+  than one process during a rollout or takeover attempt, so the lease binds the `ControllerId` and
+  the instance together: only the same process that holds the current lease can confirm or renew it,
+  while another process declaring the same `ControllerId` receives `lease_held` or `stale_controller`.
+  The instance value constrains lease eligibility only and changes no service authentication.
 
 The service identity only proves "this is the trusted Controller". It does not stand in for runtime
 use permissions, exclusive sessions or the various generation checks (see

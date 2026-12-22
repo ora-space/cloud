@@ -37,15 +37,16 @@ retry lives in the gRPC layer.
 
 The whole deployment has one global coordination lease (`ControllerLeaseService`):
 
-- `AcquireLease` takes the lease when it is free or expired and **increments the epoch**; while it is
-  still valid and held by someone else the answer is `lease_held`. A holder acquiring again only
-  confirms.
+- `AcquireLease` takes the lease when it is free or expired and **increments the epoch**. While it is
+  still valid, only the same Controller process instance (same `ControllerId` and
+  `x-ora-controller-instance`) repeating the call confirms it; any other process receives
+  `lease_held`. Two processes declaring one `ControllerId` therefore never share an epoch.
 - `RenewLease` extends it by 30 seconds; the convention is to renew every 10 seconds. `ReleaseLease`
   expires it immediately. Expiry is judged by the database clock.
 - **The epoch is the fencing token for every write.** Claims, registrations, advances, effect plans,
-  permits and other writes all check that the caller holds the current lease with a matching epoch,
-  and return `stale_controller` otherwise. An old Controller replaced by a new holder fails every write
-  even while it keeps running.
+  permits and other writes all check that the caller holds the current lease (same `ControllerId` and
+  process instance) with a matching epoch, and return `stale_controller` otherwise. An old Controller
+  replaced by a new holder fails every write even while it keeps running.
 - Recovery reads (`GetDispatch`, `ListPendingDispatches`) need no lease: a successor has to find the
   original executions before it can decide what to do next, and reading changes no ownership.
 

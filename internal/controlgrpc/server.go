@@ -30,8 +30,17 @@ import (
 // matches the trusted Controller service certificate; it never grants runtime user authority.
 const HolderMetadata = "x-ora-controller-id"
 
+// InstanceMetadata names the calling Controller process. One ControllerId may be shared by several
+// processes (a rollout or a takeover attempt), so the lease binds its epoch to this instance too;
+// a different value cannot confirm or renew the live holder's lease. Absent metadata is the empty
+// instance, which keeps a deployment whose callers name no instance on its previous behavior.
+const InstanceMetadata = "x-ora-controller-instance"
+
 // maxHolder bounds the self-declared identity like any other untrusted identifier.
 const maxHolder = 256
+
+// maxInstance bounds the self-declared process instance value.
+const maxInstance = 200
 
 // keepaliveMinTime is the shortest client PING interval the listener accepts without counting a
 // strike. grpc-go's default policy (5 minutes, no PINGs without an active stream) sends
@@ -133,7 +142,18 @@ func holder(ctx context.Context) (context.Context, error) {
 	if len(values) != 1 || strings.TrimSpace(values[0]) == "" || len(values[0]) > maxHolder {
 		return nil, status.Error(codes.InvalidArgument, HolderMetadata+" metadata is required")
 	}
-	claims := &core.Claims{Kind: "service", Role: "controller", RegisteredClaims: jwt.RegisteredClaims{Subject: values[0]}}
+	instances := md.Get(InstanceMetadata)
+	if len(instances) > 1 {
+		return nil, status.Error(codes.InvalidArgument, InstanceMetadata+" must be a single value")
+	}
+	instance := ""
+	if len(instances) == 1 {
+		if len(instances[0]) > maxInstance || instances[0] != strings.TrimSpace(instances[0]) {
+			return nil, status.Error(codes.InvalidArgument, InstanceMetadata+" is invalid")
+		}
+		instance = instances[0]
+	}
+	claims := &core.Claims{Kind: "service", Role: "controller", Instance: instance, RegisteredClaims: jwt.RegisteredClaims{Subject: values[0]}}
 	return context.WithValue(ctx, claimsKey{}, claims), nil
 }
 

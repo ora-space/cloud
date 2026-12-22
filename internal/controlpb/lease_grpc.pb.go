@@ -32,8 +32,9 @@ const (
 // Cloud rejects writes whose epoch is not the current valid lease so a stale Controller cannot
 // overwrite newer state. Expiry is measured on the database clock, never the caller's.
 type ControllerLeaseServiceClient interface {
-	// Takes the lease when it is free or expired, or confirms it when the caller already holds it.
-	// A valid lease held by someone else fails with FAILED_PRECONDITION (LEASE_HELD).
+	// Takes the lease when it is free or expired, or confirms it for the same Controller process
+	// instance that already holds it. A valid lease held by any other process fails with
+	// FAILED_PRECONDITION (LEASE_HELD), even when it declares the same ControllerId.
 	AcquireLease(ctx context.Context, in *AcquireLeaseRequest, opts ...grpc.CallOption) (*AcquireLeaseResponse, error)
 	// Extends the caller's valid lease; a stale epoch fails with FAILED_PRECONDITION (STALE_CONTROLLER).
 	RenewLease(ctx context.Context, in *RenewLeaseRequest, opts ...grpc.CallOption) (*RenewLeaseResponse, error)
@@ -87,8 +88,9 @@ func (c *controllerLeaseServiceClient) ReleaseLease(ctx context.Context, in *Rel
 // Cloud rejects writes whose epoch is not the current valid lease so a stale Controller cannot
 // overwrite newer state. Expiry is measured on the database clock, never the caller's.
 type ControllerLeaseServiceServer interface {
-	// Takes the lease when it is free or expired, or confirms it when the caller already holds it.
-	// A valid lease held by someone else fails with FAILED_PRECONDITION (LEASE_HELD).
+	// Takes the lease when it is free or expired, or confirms it for the same Controller process
+	// instance that already holds it. A valid lease held by any other process fails with
+	// FAILED_PRECONDITION (LEASE_HELD), even when it declares the same ControllerId.
 	AcquireLease(context.Context, *AcquireLeaseRequest) (*AcquireLeaseResponse, error)
 	// Extends the caller's valid lease; a stale epoch fails with FAILED_PRECONDITION (STALE_CONTROLLER).
 	RenewLease(context.Context, *RenewLeaseRequest) (*RenewLeaseResponse, error)

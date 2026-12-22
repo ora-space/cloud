@@ -190,11 +190,14 @@ func lease(t *transaction, r *ControlRequest) Object {
 	if r.Action == "lease_acquire" {
 		switch {
 		case old == nil:
-			t.exec("INSERT INTO controller_leases(name,holder_id,epoch,expires_at) VALUES('global',$1,1,clock_timestamp()+interval '30 seconds')", r.Service.Subject)
+			t.exec("INSERT INTO controller_leases(name,holder_id,instance_id,epoch,expires_at) VALUES('global',$1,$2,1,clock_timestamp()+interval '30 seconds')", r.Service.Subject, r.Service.Instance)
 		case old.B("valid"):
-			require(old.S("holderId") == r.Service.Subject, 409, "lease_held")
+			// A valid lease is confirmed only by the process instance that already holds it. Another
+			// process behind the same persistent ControllerId must wait for expiry instead of
+			// adopting the live holder's epoch, which would let its stale Node reports pass the fence.
+			require(old.S("holderId") == r.Service.Subject && old.S("instanceId") == r.Service.Instance, 409, "lease_held")
 		default:
-			t.exec("UPDATE controller_leases SET holder_id=$1,epoch=epoch+1,expires_at=clock_timestamp()+interval '30 seconds' WHERE name='global'", r.Service.Subject)
+			t.exec("UPDATE controller_leases SET holder_id=$1,instance_id=$2,epoch=epoch+1,expires_at=clock_timestamp()+interval '30 seconds' WHERE name='global'", r.Service.Subject, r.Service.Instance)
 		}
 	} else {
 		leaseValid(t, r)
@@ -209,11 +212,14 @@ func lease(t *transaction, r *ControlRequest) Object {
 			reject(404, "not_found")
 		}
 	}
-	return t.one("SELECT * FROM controller_leases WHERE name='global'")
+	row := t.one("SELECT * FROM controller_leases WHERE name='global'")
+	// The process instance is Cloud-internal: neither the JSON nor the gRPC Lease carries it.
+	delete(row, "instanceId")
+	return row
 }
 
 func leaseValid(t *transaction, r *ControlRequest) {
-	l := t.one("SELECT * FROM controller_leases WHERE name='global' AND holder_id=$1 AND epoch=$2 AND expires_at>clock_timestamp()", r.Service.Subject, r.Body.N("epoch"))
+	l := t.one("SELECT * FROM controller_leases WHERE name='global' AND holder_id=$1 AND instance_id=$2 AND epoch=$3 AND expires_at>clock_timestamp()", r.Service.Subject, r.Service.Instance, r.Body.N("epoch"))
 	require(l != nil, 409, "stale_controller")
 }
 
