@@ -87,6 +87,7 @@ There are currently 78 SQL files.
 | [0073_member_join_provenance.sql](0073_member_join_provenance.sql) | Link notes and member admission provenance without invented history |
 | [0074_node_unavailable_attempts.sql](0074_node_unavailable_attempts.sql) | Non-negative Node-unavailable attempt count on operations, defaulting to 0 |
 | [0075_scheduled_task_live_name.sql](0075_scheduled_task_live_name.sql) | Scheduled task names unique among live definitions only; deleting frees the name |
+| [0076_controller_lease_instance.sql](0076_controller_lease_instance.sql) | Global lease bound to the Controller process instance |
 
 0050 copies no personal connection or key and backfills no historical run. Clearing configuration retains its revision; run options are stored separately from shared run input.
 

@@ -87,6 +87,7 @@ SQL 通过 `core/store.go` 的 `embed.FS` 编入二进制。`Store.Migrate` 在�
 | [0073_member_join_provenance.sql](0073_member_join_provenance.sql) | 链接管理备注与成员加入来源，不回填未知历史 |
 | [0074_node_unavailable_attempts.sql](0074_node_unavailable_attempts.sql) | 操作的 Node 不可用尝试计数，默认 0 且不可为负 |
 | [0075_scheduled_task_live_name.sql](0075_scheduled_task_live_name.sql) | 定时任务名称只在未删除的定义里唯一，删除后释放名称 |
+| [0076_controller_lease_instance.sql](0076_controller_lease_instance.sql) | 全局租约绑定 Controller 进程实例 |
 
 0050 不复制个人连接或 Key，不回填历史运行；清除配置保留 revision，运行选项独立于共享运行输入保存。
 
