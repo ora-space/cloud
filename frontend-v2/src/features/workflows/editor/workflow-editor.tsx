@@ -153,6 +153,7 @@ import {
   collectWorkflowDependencies,
   importPublishVersion,
   parseWorkflowImportFile,
+  serializeWorkflowExport,
   workflowExportDocument,
 } from "@/lib/workflows/editor/workflow-transfer";
 import { useWorkflowDraftAutosave } from "./use-workflow-draft-autosave";
@@ -1011,21 +1012,19 @@ function WorkflowEditorContent({
       return null;
     }
     if (exportVersion === null) {
-      return JSON.stringify(workflowExportDocument(workflow, null), null, 2);
+      return serializeWorkflowExport(workflowExportDocument(workflow, null));
     }
     if (exportVersionQuery.data === undefined) {
       return null;
     }
     const envelope = parseWorkflowGraph(exportVersionQuery.data.graph);
-    return JSON.stringify(
+    return serializeWorkflowExport(
       workflowExportDocument(workflow, {
         ...envelope,
         globalVariables: normalizeWorkflowGlobalVariables(
           envelope.globalVariables,
         ),
       }),
-      null,
-      2,
     );
   }, [exportRequestId, exportVersion, exportVersionQuery.data, workflow]);
   /** Plugin references of the previewed import file. */
@@ -1790,7 +1789,7 @@ function WorkflowEditorContent({
       }
       const written = await platform.saveTextFile({
         defaultFileName: fileName,
-        content: `${JSON.stringify(exported, null, 2)}\n`,
+        content: serializeWorkflowExport(exported),
       });
       if (written) {
         toast.success(

@@ -1,5 +1,6 @@
 import type { InstalledPlugin, Skill } from "../contracts";
 import { WORKFLOW_NODE_KINDS, type DemoWorkflow } from "../mock";
+import { serializeWorkflowGraph } from "../runtime";
 
 /** Largest workflow file accepted for preview; larger files are rejected before parsing. */
 export const MAX_WORKFLOW_IMPORT_BYTES = 5 * 1024 * 1024;
@@ -376,6 +377,33 @@ export function workflowExportDocument(
     annotations: snapshot.annotations as DemoWorkflow["annotations"],
     globalVariables: snapshot.globalVariables,
   };
+}
+
+/**
+ * Writes an export document as the text of its file.
+ *
+ * The storage codec chooses the graph shape: Loop containers keep top-level `schemaVersion: 2`,
+ * and `failBranch` graphs keep a v3 wrapper with that version inside `graph`. Exchange identity
+ * stays at the root of either shape.
+ */
+export function serializeWorkflowExport(workflow: DemoWorkflow): string {
+  const graphDocument: unknown = JSON.parse(
+    serializeWorkflowGraph(
+      workflow as unknown as Parameters<typeof serializeWorkflowGraph>[0],
+    ),
+  );
+  const document =
+    isRecord(graphDocument) &&
+    (graphDocument.schemaVersion === 3 || Array.isArray(graphDocument.nodes))
+      ? {
+          ...graphDocument,
+          name: workflow.name,
+          id: workflow.id,
+          description: workflow.description,
+          updatedAt: workflow.updatedAt,
+        }
+      : workflow;
+  return `${JSON.stringify(document, null, 2)}\n`;
 }
 
 /** Formats a byte count the way file sizes are shown next to import file names. */
