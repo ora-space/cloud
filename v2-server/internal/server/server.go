@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wanglongan587/cloud/v2-server/internal/chat"
+	"github.com/wanglongan587/cloud/v2-server/internal/desktoprelease"
 	"github.com/wanglongan587/cloud/v2-server/internal/execution"
 	"github.com/wanglongan587/cloud/v2-server/internal/execution/executiontest"
 	"github.com/wanglongan587/cloud/v2-server/internal/login"
@@ -149,6 +150,10 @@ type Options struct {
 	WorkspaceReclaims chat.Reclaims
 	// MaxPatchBytes caps a downloadable delivery patch; zero or less uses DefaultMaxPatchBytes.
 	MaxPatchBytes int
+	// DesktopReleases is the desktop release configuration (V2_DESKTOP_RELEASE_*): the storage the
+	// deployment configured, if any, and the maintainers allowed to change releases. The zero value
+	// lets storage be registered through the API and every signed-in account maintain releases.
+	DesktopReleases desktoprelease.Config
 	// Context is the server's lifetime: work the handler runs beyond any one request, such as a
 	// decomposition verdict other requests share, stops when it ends. Nil uses
 	// context.Background(), for tests and callers whose handler lives as long as the process.
@@ -290,6 +295,7 @@ func newRouter(h *handler) *router {
 	h.notificationRoutes(rt)
 	h.taskDecompositionRoutes(rt)
 	h.taskWorkflowRoutes(rt)
+	h.desktopReleaseRoutes(rt)
 	rt.public("/api/", func(w http.ResponseWriter, _ *http.Request) { fault(w, http.StatusNotFound, "not_found") })
 	return rt
 }
@@ -310,6 +316,8 @@ type handler struct {
 	attempts *loginAttempts
 	// desktopCodes holds approved desktop logins until the desktop exchanges their code.
 	desktopCodes *desktopCodes
+	// desktopStatsCache keeps desktop active-user statistics until the next hour.
+	desktopStatsCache *desktopStatsCache
 }
 
 // newHandler makes omitted dependencies safe without inferring one interface from another.
@@ -325,7 +333,7 @@ func newHandler(s Store, o Options) *handler {
 	if lifetime == nil {
 		lifetime = context.Background()
 	}
-	h := &handler{store: s, opts: o, verdicts: newDecompositionVerdicts(lifetime), patchSlots: make(chan struct{}, maxConcurrentPatches), attempts: newLoginAttempts(), desktopCodes: newDesktopCodes()}
+	h := &handler{store: s, opts: o, verdicts: newDecompositionVerdicts(lifetime), patchSlots: make(chan struct{}, maxConcurrentPatches), attempts: newLoginAttempts(), desktopCodes: newDesktopCodes(), desktopStatsCache: &desktopStatsCache{}}
 	if cs, ok := s.(chat.Store); ok {
 		h.chats = chat.New(cs, o.Execution, o.Catalog, chat.Options{Reclaims: o.WorkspaceReclaims})
 	}
