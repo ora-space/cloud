@@ -1485,7 +1485,7 @@
           "durationMs": {
             "type": "integer",
             "minimum": 0,
-            "description": "From the first request to the last byte, excluding verification and writing."
+            "description": "From the first request until the package is downloaded and its signature verified, excluding writing to disk."
           },
           "error": {
             "type": "string",
@@ -1583,7 +1583,7 @@
           },
           "everActive": {
             "type": "boolean",
-            "description": "Has been active, so only its links may change."
+            "description": "Has been active, so it cannot be deleted and no new package can be uploaded for its version."
           },
           "releaseNotes": {
             "allOf": [
