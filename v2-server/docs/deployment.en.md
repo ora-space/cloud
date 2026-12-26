@@ -82,6 +82,14 @@ Keep configuration and secrets in protected process-manager configuration, outsi
   and changing the URL requires supplying new credentials or explicitly clearing saved ones.
 - `V2_PLUGIN_MARKETPLACE_BRANCH` and `V2_PLUGIN_MARKETPLACE_INTERVAL`: used only with the official
   source enabled; defaults are main and 5m.
+- `V2_DESKTOP_RELEASE_S3_*`: optional S3-compatible storage for desktop installers. `ENDPOINT`,
+  `BUCKET`, `ACCESS_KEY` and `SECRET_KEY` must be set together (plus optional `REGION`, `PREFIX`,
+  `PATH_STYLE`, `PUBLIC_BASE`; see the service README); a partial configuration refuses to start.
+  When unset, an external admin tool may register the storage, with its keys sealed by
+  `V2_MARKET_CREDENTIAL_KEY`, which must then be kept stable as well. Desktops must be able to read
+  the installers' public URLs without keys.
+- `V2_DESKTOP_RELEASE_MAINTAINERS`: optional comma-separated account UUIDs allowed to publish and
+  activate desktop releases; when unset every signed-in account may.
 - `V2_MODEL_*` / `V2_ANTHROPIC_MODEL_*`: see the service README for model connections.
   Changing model connections or credential bindings may prevent
   existing conversations from continuing; notify users and start new conversations while retaining history.
