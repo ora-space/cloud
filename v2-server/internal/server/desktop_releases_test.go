@@ -480,6 +480,9 @@ func TestDesktopStorageRegistrationAndUploads(t *testing.T) {
 	if out := f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": "http://s3.example.com", "bucket": s3.Bucket, "accessKey": "a", "secretKey": "b", "revision": 0}, 400, "invalid_storage"); out["params"].(map[string]any)["field"] != "endpoint" {
 		t.Fatalf("http endpoint = %v", out)
 	}
+	if out := f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": s3.URL, "bucket": s3.Bucket, "prefix": "desktop/.hidden", "accessKey": "a", "secretKey": "b", "revision": 0}, 400, "invalid_storage"); out["params"].(map[string]any)["field"] != "prefix" {
+		t.Fatalf("dot-segment prefix = %v", out)
+	}
 
 	input["secretKey"] = s3.SecretKey
 	saved := f.expect("PUT", base+"/storage", admin, input, 200, "")

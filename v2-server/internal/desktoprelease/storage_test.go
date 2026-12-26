@@ -61,6 +61,13 @@ func TestStorageNormalize(t *testing.T) {
 			t.Errorf("%s: %v", field, e)
 		}
 	}
+	for _, prefix := range []string{".hidden", "a/.b", "a/../b", "a..b", "a/./b"} {
+		c := desktoprelease.Storage{Endpoint: "https://s3.example.com", Bucket: "ora", Prefix: prefix, AccessKey: "AK", SecretKey: "SK"}
+		var se *desktoprelease.StorageError
+		if e := c.Normalize(); !errors.As(e, &se) || se.Field != "prefix" {
+			t.Errorf("prefix %s: %v", prefix, e)
+		}
+	}
 	for _, endpoint := range []string{"http://127.0.0.1:9000", "http://localhost:9000", "http://[::1]:9000", "https://s3.example.com:8443"} {
 		c := desktoprelease.Storage{Endpoint: endpoint, Bucket: "ora", AccessKey: "AK", SecretKey: "SK"}
 		if e := c.Normalize(); e != nil {

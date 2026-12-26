@@ -36,13 +36,14 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 
 	for name, change := range map[string]map[string]string{
-		"missing bucket":       {"V2_DESKTOP_RELEASE_S3_BUCKET": ""},
-		"missing secret":       {"V2_DESKTOP_RELEASE_S3_SECRET_KEY": ""},
-		"no endpoint":          {"V2_DESKTOP_RELEASE_S3_ENDPOINT": ""},
-		"endpoint with a path": {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "https://s3.example.com/base"},
-		"plain http endpoint":  {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "http://s3.example.com"},
-		"bad endpoint":         {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "s3.example.com"},
-		"maintainer not uuid":  {"V2_DESKTOP_RELEASE_MAINTAINERS": "zhang"},
+		"missing bucket":        {"V2_DESKTOP_RELEASE_S3_BUCKET": ""},
+		"missing secret":        {"V2_DESKTOP_RELEASE_S3_SECRET_KEY": ""},
+		"no endpoint":           {"V2_DESKTOP_RELEASE_S3_ENDPOINT": ""},
+		"endpoint with a path":  {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "https://s3.example.com/base"},
+		"dot segment in prefix": {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "https://s3.example.com", "V2_DESKTOP_RELEASE_S3_PREFIX": "desktop/.cache"},
+		"plain http endpoint":   {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "http://s3.example.com"},
+		"bad endpoint":          {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "s3.example.com"},
+		"maintainer not uuid":   {"V2_DESKTOP_RELEASE_MAINTAINERS": "zhang"},
 	} {
 		values := map[string]string{}
 		for k, v := range full {

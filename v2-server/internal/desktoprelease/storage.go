@@ -50,7 +50,6 @@ func (e *StorageError) Error() string { return "invalid storage " + e.Field }
 
 var (
 	bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	prefixPattern = regexp.MustCompile(`^[\w.-]+(/[\w.-]+)*$`)
 )
 
 // Normalize trims s and checks every field, returning a *StorageError naming the first malformed
@@ -69,7 +68,8 @@ func (s *Storage) Normalize() error {
 		return &StorageError{"endpoint"}
 	case !bucketPattern.MatchString(s.Bucket):
 		return &StorageError{"bucket"}
-	case len(s.Prefix) > 200 || !prefixPattern.MatchString(s.Prefix):
+	// The prefix follows the object key segment rules (no segment starting with "." and no "..").
+	case len(s.Prefix) > 200 || !keyPattern.MatchString(s.Prefix) || strings.Contains(s.Prefix, ".."):
 		return &StorageError{"prefix"}
 	case s.AccessKey == "" || len(s.AccessKey) > 256:
 		return &StorageError{"accessKey"}
