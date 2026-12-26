@@ -40,6 +40,14 @@ func TestComputeStatsDefinitions(t *testing.T) {
 		t.Fatalf("filtered versions = %+v", only.Versions)
 	}
 
+	// Yesterday needs its whole 24-hour window: data from 47 hours back, not 46.
+	if full := ComputeStats(rows, ago(47), current, "24h", 24, ""); full.Now.ActiveYesterday == nil {
+		t.Fatal("47 hours of data has no yesterday")
+	}
+	if partial := ComputeStats(rows[:4], ago(46), current, "24h", 24, ""); partial.Now.ActiveYesterday != nil {
+		t.Fatalf("46 hours of data has yesterday %d", *partial.Now.ActiveYesterday)
+	}
+
 	// Less than a day of data has no yesterday to compare with.
 	young := ComputeStats(rows[:2], ago(1), current, "7d", 24*7, "")
 	if young.Now.ActiveYesterday != nil || len(young.Hours) != 168 {

@@ -43,6 +43,10 @@ func TestStorageNormalize(t *testing.T) {
 	if e := s.Normalize(); e != nil || s.Endpoint != "https://s3.example.com" || s.Prefix != "desktop" {
 		t.Fatalf("normalized = %+v %v", s, e)
 	}
+	empty := desktoprelease.Storage{Endpoint: "https://s3.example.com", Bucket: "ora", Prefix: " / ", AccessKey: "AK", SecretKey: "SK"}
+	if e := empty.Normalize(); e != nil || empty.Prefix != "desktop" {
+		t.Fatalf("empty prefix = %q %v", empty.Prefix, e)
+	}
 	for field, mutate := range map[string]func(*desktoprelease.Storage){
 		"endpoint":  func(s *desktoprelease.Storage) { s.Endpoint = "s3.example.com" },
 		"bucket":    func(s *desktoprelease.Storage) { s.Bucket = "Ora_Bucket" },
@@ -57,7 +61,13 @@ func TestStorageNormalize(t *testing.T) {
 			t.Errorf("%s: %v", field, e)
 		}
 	}
-	for _, endpoint := range []string{"https://s3.example.com/base", "https://s3.example.com?x=1", "https://user@s3.example.com"} {
+	for _, endpoint := range []string{"http://127.0.0.1:9000", "http://localhost:9000", "http://[::1]:9000", "https://s3.example.com:8443"} {
+		c := desktoprelease.Storage{Endpoint: endpoint, Bucket: "ora", AccessKey: "AK", SecretKey: "SK"}
+		if e := c.Normalize(); e != nil {
+			t.Errorf("endpoint %s refused: %v", endpoint, e)
+		}
+	}
+	for _, endpoint := range []string{"http://s3.example.com", "http://10.0.0.5:9000", "ftp://127.0.0.1", "https://s3.example.com/base", "https://s3.example.com?x=1", "https://user@s3.example.com"} {
 		c := desktoprelease.Storage{Endpoint: endpoint, Bucket: "ora", AccessKey: "AK", SecretKey: "SK"}
 		if c.Normalize() == nil {
 			t.Errorf("endpoint %s accepted", endpoint)

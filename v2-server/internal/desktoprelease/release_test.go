@@ -13,7 +13,7 @@ func validPackage() Package {
 
 func TestReleaseNormalize(t *testing.T) {
 	ok := Release{Version: "0.9.1", Commit: "5e7d4338", Packages: map[string]Package{"windows-x86_64": validPackage()}}
-	if e := ok.Normalize("desktop"); e != nil || string(ok.ReleaseNotes) != `{"schema":1,"versions":[]}` {
+	if e := ok.Normalize("desktop"); e != nil || ok.ReleaseNotes != nil {
 		t.Fatalf("valid release = %v notes %s", e, ok.ReleaseNotes)
 	}
 	for name, mutate := range map[string]func(*Release){
@@ -52,7 +52,8 @@ func TestReleaseNormalize(t *testing.T) {
 			p.Size = 0
 			r.Packages = map[string]Package{"windows-x86_64": p}
 		},
-		"notes not object": func(r *Release) { r.ReleaseNotes = json.RawMessage(`[]`) },
+		"notes not object":   func(r *Release) { r.ReleaseNotes = json.RawMessage(`[]`) },
+		"notes empty object": func(r *Release) { r.ReleaseNotes = json.RawMessage(`{}`) },
 	} {
 		r := Release{Version: "0.9.1", Packages: map[string]Package{"windows-x86_64": validPackage()}}
 		mutate(&r)

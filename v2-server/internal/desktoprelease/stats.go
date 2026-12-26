@@ -27,7 +27,8 @@ type StatsHour struct {
 // StatsNow is the headline numbers at the current hour.
 type StatsNow struct {
 	Active int `json:"active"`
-	// ActiveYesterday is Active 24 hours earlier, null until there are 24 hours of data.
+	// ActiveYesterday is Active 24 hours earlier, null until the check-ins kept cover that whole
+	// 24-hour window (the oldest is at most 47 hours before the current hour).
 	ActiveYesterday *int `json:"activeYesterday"`
 	Week            int  `json:"week"`
 	ThisHour        int  `json:"thisHour"`
@@ -109,7 +110,9 @@ func ComputeStats(rows []Checkin, earliest time.Time, current time.Time, rangeNa
 		}
 	}
 	yesterday := current.Add(-24 * time.Hour)
-	if !earliest.IsZero() && !earliest.After(yesterday) {
+	// Yesterday's figure counts the hours yesterday-23h … yesterday; with less data it would read
+	// low and suggest a growth that is only missing history.
+	if !earliest.IsZero() && !earliest.After(yesterday.Add(-23*time.Hour)) {
 		advance(yesterday)
 		n := within(yesterday, 24)
 		out.Now.ActiveYesterday = &n

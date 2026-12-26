@@ -13,7 +13,7 @@ func env(values map[string]string) func(string) string {
 
 func TestConfigFromEnv(t *testing.T) {
 	c, e := ConfigFromEnv(env(nil))
-	if e != nil || c.Storage != nil || len(c.Maintainers) != 0 || !c.IsMaintainer("anyone") {
+	if e != nil || c.Storage != nil || len(c.Maintainers) != 0 || c.IsMaintainer("anyone") {
 		t.Fatalf("empty = %+v %v", c, e)
 	}
 
@@ -40,6 +40,7 @@ func TestConfigFromEnv(t *testing.T) {
 		"missing secret":       {"V2_DESKTOP_RELEASE_S3_SECRET_KEY": ""},
 		"no endpoint":          {"V2_DESKTOP_RELEASE_S3_ENDPOINT": ""},
 		"endpoint with a path": {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "https://s3.example.com/base"},
+		"plain http endpoint":  {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "http://s3.example.com"},
 		"bad endpoint":         {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "s3.example.com"},
 		"maintainer not uuid":  {"V2_DESKTOP_RELEASE_MAINTAINERS": "zhang"},
 	} {

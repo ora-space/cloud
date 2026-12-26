@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,7 +72,8 @@ func (s *Server) Put(key string, body []byte) {
 
 func (s *Server) add(key string, v version) string {
 	s.nextVersion++
-	v.id = "v" + strconv.Itoa(s.nextVersion)
+	// Version ids are opaque; these carry characters that must be percent-encoded in a query.
+	v.id = "v" + strconv.Itoa(s.nextVersion) + "+/=&x"
 	s.versions[key] = append(s.versions[key], v)
 	return v.id
 }
@@ -194,11 +196,17 @@ func (s *Server) list(w http.ResponseWriter, prefix string) {
 			if vs[i].marker {
 				tag = "DeleteMarker"
 			}
-			fmt.Fprintf(&b, "<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest></%s>", tag, k, vs[i].id, i == len(vs)-1, tag)
+			fmt.Fprintf(&b, "<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest></%s>", tag, xmlText(k), xmlText(vs[i].id), i == len(vs)-1, tag)
 		}
 	}
 	b.WriteString("</ListVersionsResult>")
 	_, _ = io.WriteString(w, b.String())
+}
+
+func xmlText(s string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
 }
 
 // subresources are the query parameters Signature Version 2 includes in the canonical resource.

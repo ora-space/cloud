@@ -50,6 +50,8 @@ type releaseFixture struct {
 	clock time.Time
 	// header is the last response's headers.
 	header http.Header
+	// admin is a desktop token of 发布员, the listed maintainer.
+	admin string
 }
 
 // noRedirects lets a test see the download route's redirect instead of following it.
@@ -57,11 +59,7 @@ var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Reques
 
 func newReleaseFixture(t *testing.T, config desktoprelease.Config) *releaseFixture {
 	t.Helper()
-	s, sql := openStoreSQL(t)
-	f := &releaseFixture{t: t, store: s, sql: sql, clock: time.Now().UTC()}
-	f.srv = httptest.NewServer(server.New(s, server.Options{SessionTTL: time.Hour, DesktopReleases: config, Now: f.now}))
-	t.Cleanup(f.srv.Close)
-	return f
+	return newReleaseFixtureWith(t, server.Options{DesktopReleases: config})
 }
 
 func (f *releaseFixture) now() time.Time {
@@ -153,6 +151,9 @@ func newReleaseFixtureWith(t *testing.T, opts server.Options) *releaseFixture {
 	t.Helper()
 	s, sql := openStoreSQL(t)
 	f := &releaseFixture{t: t, store: s, sql: sql, clock: time.Now().UTC()}
+	id, token := f.account("发布员")
+	f.admin = token
+	opts.DesktopReleases.Maintainers = append(opts.DesktopReleases.Maintainers, id)
 	opts.SessionTTL, opts.Now = time.Hour, f.now
 	f.srv = httptest.NewServer(server.New(s, opts))
 	t.Cleanup(f.srv.Close)
@@ -168,11 +169,19 @@ func packageKey(version string) string {
 	return "desktop/" + version + "/3f9a1c20b7de/Ora_" + version + "_x64-setup.exe"
 }
 
+// notesFor is the ora_release_notes object a release of version registers.
+func notesFor(version string) map[string]any {
+	return map[string]any{"schema": 1, "versions": []any{map[string]any{
+		"version": desktoprelease.StableVersion(version), "date": "2026-12-20",
+		"entries": []any{map[string]any{"category": "fix", "zh-CN": "修复下载", "en-US": "Fixed downloads"}},
+	}}}
+}
+
 func releaseBody(version string) map[string]any {
 	return map[string]any{
 		"version":      version,
 		"commit":       "5e7d4338",
-		"releaseNotes": map[string]any{"schema": 1, "versions": []any{}},
+		"releaseNotes": notesFor(version),
 		"packages": map[string]any{"windows-x86_64": map[string]any{
 			"key": packageKey(version), "signature": "sig-" + version,
 			"sha256": strings.Repeat("a", 64), "size": 46137344,
@@ -184,7 +193,7 @@ func TestDesktopUpdatesForDesktops(t *testing.T) {
 	s3 := s3test.New(t)
 	s3.Put(packageKey("0.9.1"), []byte("installer bytes"))
 	f := newReleaseFixture(t, desktoprelease.Config{Storage: fileStorage(s3)})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	latest := "/api/v2/desktop-updates/latest?target=windows&arch=x86_64&current=0.9.0&install=4f1c-aa"
 	download := "/api/v2/desktop-updates/download?arch=x86_64&install=4f1c-aa&target=windows&version=0.9.1"
 
@@ -200,6 +209,13 @@ func TestDesktopUpdatesForDesktops(t *testing.T) {
 	if m["version"] != "0.9.1" || m["download"].(map[string]any)["ticket"] != true || len(platforms) != 1 ||
 		windows["signature"] != "sig-0.9.1" || windows["url"] != f.srv.URL+download {
 		t.Fatalf("manifest = %v", m)
+	}
+	// Notes follow the published manifests: notes is a string, the bilingual notes are
+	// ora_release_notes, and there is no other notes field.
+	want, _ := json.Marshal(notesFor("0.9.1"))
+	got, _ := json.Marshal(m["ora_release_notes"])
+	if m["notes"] != "Ora v0.9.1" || string(got) != string(want) || m["releaseNotes"] != nil {
+		t.Fatalf("manifest notes = %v", m)
 	}
 	// A platform without a package is not a failed check.
 	f.expect("GET", "/api/v2/desktop-updates/latest?target=linux&arch=x86_64&install=other", "", nil, 204, "")
@@ -257,7 +273,7 @@ func TestDesktopDownloadLinksUseThePublicURL(t *testing.T) {
 	s3 := s3test.New(t)
 	public, _ := url.Parse("https://ora.example.com")
 	f := newReleaseFixtureWith(t, server.Options{PublicURL: public, DesktopReleases: desktoprelease.Config{Storage: fileStorage(s3)}})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	f.expect("POST", "/api/v2/desktop-releases", admin, releaseBody("0.9.1"), 201, "")
 	f.expect("PUT", "/api/v2/desktop-releases/active", admin, map[string]any{"version": "0.9.1", "expected": nil}, 204, "")
 	m := f.expect("GET", "/api/v2/desktop-updates/latest?target=windows&arch=x86_64", "", nil, 200, "")
@@ -270,7 +286,7 @@ func TestDesktopDownloadLinksUseThePublicURL(t *testing.T) {
 func TestDesktopReleaseManagement(t *testing.T) {
 	s3 := s3test.New(t)
 	f := newReleaseFixture(t, desktoprelease.Config{Storage: fileStorage(s3)})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	base := "/api/v2/desktop-releases"
 
 	f.expect("GET", base, "", nil, 401, "unauthenticated")
@@ -280,18 +296,38 @@ func TestDesktopReleaseManagement(t *testing.T) {
 		t.Fatalf("created = %v", created)
 	}
 	f.expect("POST", base, admin, releaseBody("0.9.1"), 409, "release_exists")
-	for name, change := range map[string]func(map[string]any){
-		"no signature":     func(p map[string]any) { p["signature"] = "" },
-		"outside prefix":   func(p map[string]any) { p["key"] = "elsewhere/0.9.2/x/Ora_0.9.2_x64-setup.exe" },
-		"another version":  func(p map[string]any) { p["key"] = packageKey("0.9.1") },
-		"not an installer": func(p map[string]any) { p["key"] = "desktop/0.9.2/x/readme.txt" },
+	for name, c := range map[string]struct {
+		change func(map[string]any)
+		field  string
+	}{
+		"no signature":     {func(p map[string]any) { p["signature"] = "" }, "packages.windows-x86_64.signature"},
+		"outside prefix":   {func(p map[string]any) { p["key"] = "elsewhere/0.9.2/x/Ora_0.9.2_x64-setup.exe" }, "packages.windows-x86_64.key"},
+		"another version":  {func(p map[string]any) { p["key"] = packageKey("0.9.1") }, "packages.windows-x86_64.key"},
+		"not an installer": {func(p map[string]any) { p["key"] = "desktop/0.9.2/x/readme.txt" }, "packages.windows-x86_64.key"},
 	} {
 		body := releaseBody("0.9.2")
-		change(body["packages"].(map[string]any)["windows-x86_64"].(map[string]any))
-		if got, out := f.call("POST", base, admin, body); got != 400 || out["code"] != "invalid_release" {
+		c.change(body["packages"].(map[string]any)["windows-x86_64"].(map[string]any))
+		if got, out := f.call("POST", base, admin, body); got != 400 || out["code"] != "invalid_release" || out["params"].(map[string]any)["field"] != c.field {
 			t.Errorf("%s = %d %v", name, got, out)
 		}
 	}
+	// Notes must be the manifest's ora_release_notes object, for this version.
+	badNotes := releaseBody("0.9.2")
+	badNotes["releaseNotes"] = notesFor("0.9.0")
+	if out := f.expect("POST", base, admin, badNotes, 400, "invalid_release"); out["params"].(map[string]any)["field"] != "releaseNotes.versions" {
+		t.Fatalf("notes without this version = %v", out)
+	}
+	badNotes["releaseNotes"] = map[string]any{"schema": 1, "versions": []any{map[string]any{"version": "0.9.2", "date": "2026-13-01",
+		"entries": []any{map[string]any{"category": "fix", "zh-CN": "修复", "en-US": "Fixed"}}}}}
+	if out := f.expect("POST", base, admin, badNotes, 400, "invalid_release"); out["params"].(map[string]any)["field"] != "releaseNotes.versions[0].date" {
+		t.Fatalf("bad date = %v", out)
+	}
+	noNotes := releaseBody("0.9.3")
+	delete(noNotes, "releaseNotes")
+	if out := f.expect("POST", base, admin, noNotes, 201, ""); out["releaseNotes"] != nil {
+		t.Fatalf("release without notes = %v", out)
+	}
+	f.expect("DELETE", base+"/0.9.3", admin, nil, 204, "")
 	f.expect("POST", base, admin, releaseBody("v1"), 400, "invalid_release")
 	f.expect("POST", base, admin, releaseBody("0.10.0"), 201, "")
 	list := f.expect("GET", base, admin, nil, 200, "")["items"].([]any)
@@ -337,7 +373,7 @@ func TestDesktopReleaseManagement(t *testing.T) {
 
 func TestDesktopReleaseNeedsStorage(t *testing.T) {
 	f := newReleaseFixture(t, desktoprelease.Config{})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	f.expect("POST", "/api/v2/desktop-releases", admin, releaseBody("0.9.1"), 409, "storage_not_configured")
 }
 
@@ -361,11 +397,43 @@ func TestDesktopReleaseWritesNeedAMaintainerWhenListed(t *testing.T) {
 		return token
 	}
 	aliceToken, bobToken := tokenOf(alice), tokenOf(bob)
+	for _, w := range releaseWrites() {
+		f.expect(w.method, w.path, bobToken, w.body, 403, "not_maintainer")
+	}
 	base := "/api/v2/desktop-releases"
-	for _, w := range []struct {
-		method, path string
-		body         any
-	}{
+	for _, path := range []string{base, base + "/activations", base + "/distribution", base + "/storage", base + "/team-settings", base + "/stats?range=24h"} {
+		f.expect("GET", path, bobToken, nil, 200, "")
+	}
+	f.expect("POST", base, aliceToken, releaseBody("0.9.1"), 201, "")
+}
+
+// Without V2_DESKTOP_RELEASE_MAINTAINERS nobody may change anything: management is read-only.
+func TestDesktopReleaseManagementIsReadOnlyWithoutMaintainers(t *testing.T) {
+	credentialKey(t)
+	s, sql := openStoreSQL(t)
+	s3 := s3test.New(t)
+	f := &releaseFixture{t: t, store: s, sql: sql, clock: time.Now()}
+	f.srv = httptest.NewServer(server.New(s, server.Options{SessionTTL: time.Hour, DesktopReleases: desktoprelease.Config{Storage: fileStorage(s3)}}))
+	t.Cleanup(f.srv.Close)
+	_, token := f.account("someone")
+	for _, w := range releaseWrites() {
+		f.expect(w.method, w.path, token, w.body, 403, "not_maintainer")
+	}
+	base := "/api/v2/desktop-releases"
+	for _, path := range []string{base, base + "/activations", base + "/distribution", base + "/storage", base + "/team-settings", base + "/stats?range=24h"} {
+		f.expect("GET", path, token, nil, 200, "")
+	}
+}
+
+type releaseWrite struct {
+	method, path string
+	body         any
+}
+
+// releaseWrites is one request to every route that changes something.
+func releaseWrites() []releaseWrite {
+	base := "/api/v2/desktop-releases"
+	return []releaseWrite{
 		{"POST", base, releaseBody("0.9.1")},
 		{"DELETE", base + "/0.9.1", nil},
 		{"PUT", base + "/active", map[string]any{"version": nil, "expected": nil}},
@@ -376,13 +444,7 @@ func TestDesktopReleaseWritesNeedAMaintainerWhenListed(t *testing.T) {
 		{"DELETE", base + "/uploads/probe?key=desktop/_probe/connection-test-000000000000.txt", nil},
 		{"POST", base + "/downloads/sign", map[string]any{"key": packageKey("0.9.1")}},
 		{"PUT", base + "/team-settings", map[string]any{"intranet": map[string]any{"npm": "", "crates": "", "rustup": ""}, "revision": 0}},
-	} {
-		f.expect(w.method, w.path, bobToken, w.body, 403, "not_maintainer")
 	}
-	for _, path := range []string{base, base + "/activations", base + "/distribution", base + "/storage", base + "/team-settings", base + "/stats?range=24h"} {
-		f.expect("GET", path, bobToken, nil, 200, "")
-	}
-	f.expect("POST", base, aliceToken, releaseBody("0.9.1"), 201, "")
 }
 
 func credentialKey(t *testing.T) {
@@ -396,11 +458,11 @@ func TestDesktopStorageRegistrationAndUploads(t *testing.T) {
 	credentialKey(t)
 	s3 := s3test.New(t)
 	f := newReleaseFixture(t, desktoprelease.Config{})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	base := "/api/v2/desktop-releases"
 
 	view := f.expect("GET", base+"/storage", admin, nil, 200, "")
-	if view["configured"] != false || view["source"] != nil || view["registrable"] != true || view["revision"] != 0.0 {
+	if view["configured"] != false || view["source"] != nil || view["registrable"] != true || view["revision"] != 0.0 || view["prefix"] != "desktop" {
 		t.Fatalf("initial storage = %v", view)
 	}
 	f.expect("POST", base+"/uploads", admin, map[string]any{"version": "0.9.2", "file": "Ora_0.9.2_x64-setup.exe", "sha256": strings.Repeat("a", 64), "size": 1}, 409, "storage_not_configured")
@@ -414,6 +476,10 @@ func TestDesktopStorageRegistrationAndUploads(t *testing.T) {
 		t.Fatalf("a failed test saved the storage: %v", v)
 	}
 	f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": s3.URL + "/base", "bucket": s3.Bucket, "accessKey": "a", "secretKey": "b", "revision": 0}, 400, "invalid_storage")
+	// Desktops do not follow an https→http redirect, so storage must be https (loopback excepted).
+	if out := f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": "http://s3.example.com", "bucket": s3.Bucket, "accessKey": "a", "secretKey": "b", "revision": 0}, 400, "invalid_storage"); out["params"].(map[string]any)["field"] != "endpoint" {
+		t.Fatalf("http endpoint = %v", out)
+	}
 
 	input["secretKey"] = s3.SecretKey
 	saved := f.expect("PUT", base+"/storage", admin, input, 200, "")
@@ -434,6 +500,12 @@ func TestDesktopStorageRegistrationAndUploads(t *testing.T) {
 		t.Fatalf("the server's test left versions or delete markers: %v", keys)
 	}
 	f.expect("PUT", base+"/storage", admin, input, 409, "settings_changed")
+	// A replacement that fails the test changes nothing.
+	broken := map[string]any{"endpoint": s3.URL, "bucket": s3.Bucket, "prefix": "elsewhere", "accessKey": s3.AccessKey, "secretKey": "wrong-secret", "revision": 1}
+	f.expect("PUT", base+"/storage", admin, broken, 400, "storage_unreachable")
+	if v := f.expect("GET", base+"/storage", admin, nil, 200, ""); v["revision"] != 1.0 || v["prefix"] != "desktop" || v["configured"] != true {
+		t.Fatalf("a failed replacement changed the storage: %v", v)
+	}
 	// Changing the prefix without the secret key keeps the registered one.
 	delete(input, "secretKey")
 	input["revision"] = 1
@@ -529,7 +601,7 @@ func TestDesktopStorageNotRegistrable(t *testing.T) {
 	t.Run("without V2_MARKET_CREDENTIAL_KEY", func(t *testing.T) {
 		t.Setenv("V2_MARKET_CREDENTIAL_KEY", "")
 		f := newReleaseFixture(t, desktoprelease.Config{})
-		_, admin := f.account("发布员")
+		admin := f.admin
 		if v := f.expect("GET", "/api/v2/desktop-releases/storage", admin, nil, 200, ""); v["registrable"] != false {
 			t.Fatalf("storage = %v", v)
 		}
@@ -539,7 +611,7 @@ func TestDesktopStorageNotRegistrable(t *testing.T) {
 		credentialKey(t)
 		s3 := s3test.New(t)
 		f := newReleaseFixture(t, desktoprelease.Config{Storage: fileStorage(s3)})
-		_, admin := f.account("发布员")
+		admin := f.admin
 		v := f.expect("GET", "/api/v2/desktop-releases/storage", admin, nil, 200, "")
 		raw, _ := json.Marshal(v)
 		if v["source"] != "file" || v["configured"] != true || v["registrable"] != false || v["endpoint"] != s3.URL || v["prefix"] != "desktop" || strings.Contains(string(raw), s3.SecretKey) {
@@ -556,7 +628,7 @@ func TestDesktopStorageNotRegistrable(t *testing.T) {
 
 func TestDesktopTeamSettings(t *testing.T) {
 	f := newReleaseFixture(t, desktoprelease.Config{})
-	_, admin := f.account("发布员")
+	admin := f.admin
 	path := "/api/v2/desktop-releases/team-settings"
 	if v := f.expect("GET", path, admin, nil, 200, ""); v["revision"] != 0.0 {
 		t.Fatalf("initial = %v", v)
@@ -575,7 +647,7 @@ func TestDesktopTeamSettings(t *testing.T) {
 func TestDesktopStatsFromUpdateChecks(t *testing.T) {
 	f := newReleaseFixture(t, desktoprelease.Config{})
 	f.clock = time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) // hour boundaries matter here
-	_, admin := f.account("发布员")
+	admin := f.admin
 	check := func(install, version string) {
 		t.Helper()
 		f.expect("GET", fmt.Sprintf("/api/v2/desktop-updates/latest?target=windows&arch=x86_64&current=%s&install=%s", version, install), "", nil, 204, "")
@@ -614,4 +686,55 @@ func TestDesktopStatsFromUpdateChecks(t *testing.T) {
 	if n := stats("range=24h")["now"].(map[string]any); n["active"] != 3.0 {
 		t.Fatalf("after the hour: %v", n)
 	}
+}
+
+// Registered keys that no longer decrypt (the credential key was lost or replaced) stop every
+// signed link with a clear error, while update checks and tickets keep working.
+func TestDesktopStorageKeysThatNoLongerDecrypt(t *testing.T) {
+	credentialKey(t)
+	s3 := s3test.New(t)
+	f := newReleaseFixture(t, desktoprelease.Config{})
+	admin, base := f.admin, "/api/v2/desktop-releases"
+	f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": s3.URL, "bucket": s3.Bucket, "prefix": "desktop",
+		"accessKey": s3.AccessKey, "secretKey": s3.SecretKey, "revision": 0}, 200, "")
+	f.expect("POST", base, admin, releaseBody("0.9.1"), 201, "")
+	f.expect("PUT", base+"/active", admin, map[string]any{"version": "0.9.1", "expected": nil}, 204, "")
+
+	credentialKey(t) // another key: the sealed keys no longer open
+	v := f.expect("GET", base+"/storage", admin, nil, 200, "")
+	if v["configured"] != false || v["credentialsUnreadable"] != true || v["source"] != "registered" {
+		t.Fatalf("storage = %v", v)
+	}
+	f.expect("POST", base+"/uploads", admin, map[string]any{"version": "0.9.2", "file": "Ora_0.9.2_x64-setup.exe", "sha256": strings.Repeat("a", 64), "size": 1}, 409, "storage_credentials_unreadable")
+	f.expect("POST", base+"/downloads/sign", admin, map[string]any{"key": packageKey("0.9.1")}, 409, "storage_credentials_unreadable")
+
+	f.expect("GET", "/api/v2/desktop-updates/latest?target=windows&arch=x86_64&install=i1", "", nil, 200, "")
+	if _, g := f.call("POST", "/api/v2/desktop-updates/tickets", "", map[string]any{"install": "i1", "version": "0.9.1", "target": "windows-x86_64"}); g["status"] != "granted" {
+		t.Fatalf("ticket = %v", g)
+	}
+	f.expect("GET", "/api/v2/desktop-updates/download?arch=x86_64&install=i1&target=windows&version=0.9.1", "", nil, 409, "storage_credentials_unreadable")
+
+	// Registering again, with the secret, recovers.
+	f.expect("PUT", base+"/storage", admin, map[string]any{"endpoint": s3.URL, "bucket": s3.Bucket, "prefix": "desktop",
+		"accessKey": s3.AccessKey, "secretKey": s3.SecretKey, "revision": 1}, 200, "")
+	f.expect("GET", "/api/v2/desktop-updates/download?arch=x86_64&install=i1&target=windows&version=0.9.1", "", nil, 302, "")
+}
+
+// Storage registered without a prefix gets "desktop", so signed links stay confined below it.
+func TestDesktopStorageWithoutAPrefixUsesTheDefault(t *testing.T) {
+	credentialKey(t)
+	s3 := s3test.New(t)
+	f := newReleaseFixture(t, desktoprelease.Config{})
+	base := "/api/v2/desktop-releases"
+	saved := f.expect("PUT", base+"/storage", f.admin, map[string]any{"endpoint": s3.URL, "bucket": s3.Bucket,
+		"accessKey": s3.AccessKey, "secretKey": s3.SecretKey, "revision": 0}, 200, "")
+	if saved["prefix"] != "desktop" {
+		t.Fatalf("prefix = %v", saved["prefix"])
+	}
+	s3.Put(packageKey("0.9.1"), []byte("installer"))
+	signed := f.expect("POST", base+"/downloads/sign", f.admin, map[string]any{"key": packageKey("0.9.1")}, 200, "")
+	if fetch(t, signed["url"].(string)) != "installer" {
+		t.Fatal("signed download")
+	}
+	f.expect("POST", base+"/downloads/sign", f.admin, map[string]any{"key": "other/0.9.1/Ora_0.9.1_x64-setup.exe"}, 400, "invalid_key")
 }

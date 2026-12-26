@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,6 +20,9 @@ import (
 	"strings"
 	"time"
 )
+
+// DefaultPrefix is the object key prefix when none is given.
+const DefaultPrefix = "desktop"
 
 // LinkExpiry is how long a presigned link stays valid.
 const LinkExpiry = 15 * time.Minute
@@ -54,14 +58,18 @@ var (
 func (s *Storage) Normalize() error {
 	s.Endpoint = strings.TrimRight(strings.TrimSpace(s.Endpoint), "/")
 	s.Bucket = strings.TrimSpace(s.Bucket)
+	// The prefix is never empty, so signed links and key checks are always confined below it.
 	s.Prefix = strings.Trim(strings.TrimSpace(s.Prefix), "/")
+	if s.Prefix == "" {
+		s.Prefix = DefaultPrefix
+	}
 	s.AccessKey = strings.TrimSpace(s.AccessKey)
 	switch {
 	case !originURL(s.Endpoint):
 		return &StorageError{"endpoint"}
 	case !bucketPattern.MatchString(s.Bucket):
 		return &StorageError{"bucket"}
-	case s.Prefix != "" && (len(s.Prefix) > 200 || !prefixPattern.MatchString(s.Prefix)):
+	case len(s.Prefix) > 200 || !prefixPattern.MatchString(s.Prefix):
 		return &StorageError{"prefix"}
 	case s.AccessKey == "" || len(s.AccessKey) > 256:
 		return &StorageError{"accessKey"}
@@ -71,11 +79,24 @@ func (s *Storage) Normalize() error {
 	return nil
 }
 
-// originURL accepts an http(s) origin: no credentials, path, query or fragment.
+// originURL accepts an https origin without credentials, path, query or fragment. Plain http is
+// accepted only for a loopback host (tests and local development): desktops download through a
+// redirect from this server and refuse to follow one from https to http, so an http endpoint would
+// break every download.
 func originURL(raw string) bool {
 	u, e := url.Parse(raw)
-	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil &&
-		u.Path == "" && u.RawQuery == "" && u.Fragment == "" && !strings.ContainsAny(raw, "?#")
+	if e != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	return u.Scheme == "https" || (u.Scheme == "http" && loopback(u.Hostname()))
+}
+
+func loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // AccessKeyHint shows the last four characters of the access key, so a reader can tell which key
@@ -145,11 +166,16 @@ func (s Storage) Presign(method, key string, expires time.Duration, now time.Tim
 
 // request builds a request signed in the Signature Version 2 Authorization header form:
 // Authorization: AWS <access key>:<signature> over VERB\n\n\n<Date>\n<CanonicalizedResource>.
-// path is the escaped path after the bucket ("" for the bucket itself); subresource is signed
-// and sent first in the query, other is sent but not signed.
+// path is the escaped path after the bucket ("" for the bucket itself). subresource is a name or
+// name=value pair: signed as is (Signature Version 2 signs the value unencoded) and sent first in
+// the query with the value percent-encoded, since version ids are opaque and may hold + / = &.
+// other is sent but not signed.
 func (s Storage) request(ctx context.Context, method, path, subresource string, other url.Values, now time.Time) (*http.Request, error) {
 	resource := "/" + s.Bucket + "/" + path
 	query := subresource
+	if name, value, ok := strings.Cut(subresource, "="); ok {
+		query = name + "=" + url.QueryEscape(value)
+	}
 	if subresource != "" {
 		resource += "?" + subresource
 	}

@@ -48,23 +48,30 @@ type Package struct {
 	Size      int64  `json:"size"`
 }
 
-// ErrInvalidRelease reports a release whose version, key or signature is malformed.
+// ErrInvalidRelease reports a release whose version, key, signature or notes are malformed; a
+// *ReleaseError names the field.
 var ErrInvalidRelease = errors.New("invalid release")
 
 const (
-	maxSignature    = 4096
-	maxKey          = 512
-	maxReleaseNotes = 128 << 10
-	maxPackages     = 16
+	maxSignature = 4096
+	maxKey       = 512
+	maxPackages  = 16
 )
 
-// Validate checks one package's format for version under the storage prefix. The server never
-// downloads the installer or verifies the signature; the admin tool does both before registering,
-// and the desktop again before installing.
+// Validate checks one package's format for version under the storage prefix, returning a
+// *ReleaseError naming the field (key, signature, sha256 or size). The server never downloads the
+// installer or verifies the signature; the admin tool does both before registering, and the
+// desktop again before installing.
 func (p Package) Validate(prefix, version string) error {
-	if !ValidPackageKey(prefix, version, p.Key) || p.Signature == "" || len(p.Signature) > maxSignature ||
-		strings.TrimSpace(p.Signature) != p.Signature || !ValidSHA256(p.SHA256) || p.Size <= 0 {
-		return ErrInvalidRelease
+	switch {
+	case !ValidPackageKey(prefix, version, p.Key):
+		return invalid("key")
+	case p.Signature == "" || len(p.Signature) > maxSignature || strings.TrimSpace(p.Signature) != p.Signature:
+		return invalid("signature")
+	case !ValidSHA256(p.SHA256):
+		return invalid("sha256")
+	case p.Size <= 0:
+		return invalid("size")
 	}
 	return nil
 }
@@ -95,49 +102,39 @@ func ValidPackageKey(prefix, version, key string) bool {
 type Release struct {
 	Version string `json:"version"`
 	// Commit is the source commit the packages were built from; absent for imported packages.
-	Commit       string             `json:"commit,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	// ReleaseNotes is the manifest's ora_release_notes object (see NormalizeNotes); null for none.
 	ReleaseNotes json.RawMessage    `json:"releaseNotes"`
 	Packages     map[string]Package `json:"packages"`
 }
 
-// emptyNotes is the release notes document of a release registered without notes.
-var emptyNotes = json.RawMessage(`{"schema":1,"versions":[]}`)
-
-// Normalize validates r against the storage prefix its packages must be under and fills absent
-// release notes, returning ErrInvalidRelease when a field is malformed.
+// Normalize validates r against the storage prefix its packages must be under, returning a
+// *ReleaseError naming the first malformed field. Release notes are re-encoded with only their
+// known fields; absent notes stay null.
 func (r *Release) Normalize(prefix string) error {
-	if !ValidVersion(r.Version) || (r.Commit != "" && !commitPattern.MatchString(r.Commit)) {
-		return ErrInvalidRelease
+	if !ValidVersion(r.Version) {
+		return invalid("version")
 	}
-	notes, e := normalizeNotes(r.ReleaseNotes)
+	if r.Commit != "" && !commitPattern.MatchString(r.Commit) {
+		return invalid("commit")
+	}
+	notes, e := NormalizeNotes(r.ReleaseNotes, r.Version)
 	if e != nil {
 		return e
 	}
 	r.ReleaseNotes = notes
 	if len(r.Packages) == 0 || len(r.Packages) > maxPackages {
-		return ErrInvalidRelease
+		return invalid("packages")
 	}
 	for target, p := range r.Packages {
-		if !ValidTarget(target) || p.Validate(prefix, r.Version) != nil {
-			return ErrInvalidRelease
+		if !ValidTarget(target) {
+			return invalid("packages." + target)
+		}
+		if e := p.Validate(prefix, r.Version); e != nil {
+			return invalid("packages." + target + "." + e.(*ReleaseError).Field)
 		}
 	}
 	return nil
-}
-
-// normalizeNotes accepts a JSON object of bounded size; null or absent becomes the empty document.
-func normalizeNotes(raw json.RawMessage) (json.RawMessage, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return emptyNotes, nil
-	}
-	if len(raw) > maxReleaseNotes {
-		return nil, ErrInvalidRelease
-	}
-	var v map[string]json.RawMessage
-	if json.Unmarshal(raw, &v) != nil || v == nil {
-		return nil, ErrInvalidRelease
-	}
-	return raw, nil
 }
 
 // ErrReleaseLocked reports a change a release that has ever been active cannot take: it cannot be

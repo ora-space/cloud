@@ -142,14 +142,19 @@ func (h *handler) desktopLatest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":      release.Version,
-		"notes":        "",
-		"pub_date":     release.CreatedAt.UTC().Format(time.RFC3339),
-		"releaseNotes": release.ReleaseNotes,
-		"platforms":    map[string]any{target: map[string]string{"url": h.downloadURL(r, release.Version, q.Get("target"), q.Get("arch"), install), "signature": p.Signature}},
-		"download":     map[string]bool{"ticket": true},
-	})
+	manifest := map[string]any{
+		"version": release.Version,
+		// The updater parses notes as a string and rejects the whole manifest otherwise; the
+		// bilingual notes travel in ora_release_notes, as in the manifests desktop builds publish.
+		"notes":     "Ora v" + release.Version,
+		"pub_date":  release.CreatedAt.UTC().Format(time.RFC3339),
+		"platforms": map[string]any{target: map[string]string{"url": h.downloadURL(r, release.Version, q.Get("target"), q.Get("arch"), install), "signature": p.Signature}},
+		"download":  map[string]bool{"ticket": true},
+	}
+	if len(release.ReleaseNotes) > 0 && string(release.ReleaseNotes) != "null" {
+		manifest["ora_release_notes"] = release.ReleaseNotes
+	}
+	writeJSON(w, http.StatusOK, manifest)
 }
 
 func (h *handler) desktopTicket(w http.ResponseWriter, r *http.Request) {
@@ -299,8 +304,13 @@ func (h *handler) createDesktopRelease(w http.ResponseWriter, r *http.Request, u
 	if !ok || !h.maintainer(w, u) {
 		return
 	}
+	// Release notes may reach a few megabytes at their limits (10 versions of 50 entries of 500
+	// code points in two languages), more than other bodies are allowed.
 	var in desktoprelease.Release
-	if !decodeStrict(w, r, &in) {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&in) != nil || d.Decode(&struct{}{}) != io.EOF {
+		fault(w, http.StatusBadRequest, "invalid_json")
 		return
 	}
 	// Package keys are checked against the storage prefix, so a release can only be registered
@@ -309,8 +319,10 @@ func (h *handler) createDesktopRelease(w http.ResponseWriter, r *http.Request, u
 	if !ok {
 		return
 	}
-	if in.Normalize(storage.Prefix) != nil {
-		fault(w, http.StatusBadRequest, "invalid_release")
+	if e := in.Normalize(storage.Prefix); e != nil {
+		var re *desktoprelease.ReleaseError
+		errors.As(e, &re)
+		faultWithParams(w, http.StatusBadRequest, "invalid_release", map[string]string{"field": re.Field})
 		return
 	}
 	release, e := s.CreateDesktopRelease(r.Context(), in, u, h.now())
@@ -370,7 +382,7 @@ func (h *handler) activateDesktopRelease(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if in.Version != nil && !desktoprelease.ValidVersion(*in.Version) {
-		fault(w, http.StatusBadRequest, "invalid_release")
+		faultWithParams(w, http.StatusBadRequest, "invalid_release", map[string]string{"field": "version"})
 		return
 	}
 	e := s.ActivateDesktopRelease(r.Context(), in.Version, in.Expected, u, h.now())
@@ -453,6 +465,9 @@ type desktopStorageView struct {
 	UpdatedBy     *string    `json:"updatedBy,omitempty"`
 	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
 	Registrable   bool       `json:"registrable"`
+	// CredentialsUnreadable says the registered keys no longer decrypt (V2_MARKET_CREDENTIAL_KEY
+	// lost or replaced): the storage must be registered again.
+	CredentialsUnreadable bool `json:"credentialsUnreadable"`
 }
 
 // resolvedStorage is the storage in effect: the deployment's, or the registered one with its keys
@@ -483,7 +498,8 @@ func (h *handler) resolveDesktopStorage(ctx context.Context, s desktopReleaseSto
 }
 
 func (h *handler) storageView(rs resolvedStorage) desktopStorageView {
-	v := desktopStorageView{Configured: rs.usable != nil,
+	// Prefix shows the default until storage is configured; it is never empty.
+	v := desktopStorageView{Configured: rs.usable != nil, Prefix: desktoprelease.DefaultPrefix,
 		Registrable: h.opts.DesktopReleases.Storage == nil && desktoprelease.RegistrationAvailable()}
 	shown := rs.usable
 	switch {
@@ -493,6 +509,7 @@ func (h *handler) storageView(rs resolvedStorage) desktopStorageView {
 		v.Source = ptr("registered")
 		shown = &rs.record.Storage
 		v.Revision, v.UpdatedBy, v.UpdatedAt = rs.record.Revision, &rs.record.UpdatedBy, &rs.record.UpdatedAt
+		v.CredentialsUnreadable = rs.usable == nil
 	}
 	if shown != nil {
 		v.Endpoint, v.Bucket, v.Prefix = shown.Endpoint, shown.Bucket, shown.Prefix
@@ -597,11 +614,18 @@ func (h *handler) saveDesktopStorage(w http.ResponseWriter, r *http.Request, u s
 	writeJSON(w, http.StatusOK, h.storageView(resolvedStorage{usable: &next, record: &saved}))
 }
 
-// usableStorage answers 409 storage_not_configured when no storage can sign links.
+// usableStorage answers 409 storage_not_configured when no storage is configured, and 409
+// storage_credentials_unreadable when registered keys no longer decrypt, so maintainers know to
+// register the storage again rather than look for a missing configuration.
 func (h *handler) usableStorage(w http.ResponseWriter, r *http.Request, s desktopReleaseStore) (*desktoprelease.Storage, bool) {
 	rs, e := h.resolveDesktopStorage(r.Context(), s)
 	if e != nil {
 		internal(w, "desktop storage", e)
+		return nil, false
+	}
+	if rs.usable == nil && rs.record != nil {
+		slog.Warn("desktop release storage keys do not decrypt; register the storage again")
+		fault(w, http.StatusConflict, "storage_credentials_unreadable")
 		return nil, false
 	}
 	if rs.usable == nil {

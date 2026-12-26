@@ -481,6 +481,9 @@ func logDesktopReleases(ctx context.Context, db *store.Store, c desktoprelease.C
 		return e
 	}
 	slog.Info("desktop releases", "storage", source, "maintainers", len(c.Maintainers))
+	if len(c.Maintainers) == 0 {
+		slog.Warn("desktop releases: no maintainers: release management is read-only; set V2_DESKTOP_RELEASE_MAINTAINERS to allow changes")
+	}
 	return nil
 }
 

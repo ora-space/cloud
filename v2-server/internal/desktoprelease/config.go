@@ -16,14 +16,13 @@ type Config struct {
 	// the API instead (when V2_MARKET_CREDENTIAL_KEY is set).
 	Storage *Storage
 	// Maintainers are the account ids allowed to change releases, quota, storage and team
-	// settings; empty lets every signed-in account do so.
+	// settings. Empty denies every change: release management is then read-only, so a deployment
+	// that forgot the list does not let every signed-in account publish desktop updates.
 	Maintainers []string
 }
 
 // IsMaintainer reports whether the account may change releases and their settings.
-func (c Config) IsMaintainer(user string) bool {
-	return len(c.Maintainers) == 0 || slices.Contains(c.Maintainers, user)
-}
+func (c Config) IsMaintainer(user string) bool { return slices.Contains(c.Maintainers, user) }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -65,17 +64,17 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		}
 	}
 	prefix := getenv("V2_DESKTOP_RELEASE_S3_PREFIX")
-	if prefix == "" {
-		prefix = "desktop"
-	}
 	s := &Storage{
 		Endpoint: getenv("V2_DESKTOP_RELEASE_S3_ENDPOINT"), Bucket: getenv("V2_DESKTOP_RELEASE_S3_BUCKET"),
-		Prefix:    prefix,
+		Prefix:    prefix, // Normalize defaults it
 		AccessKey: getenv("V2_DESKTOP_RELEASE_S3_ACCESS_KEY"), SecretKey: getenv("V2_DESKTOP_RELEASE_S3_SECRET_KEY"),
 	}
 	if e := s.Normalize(); e != nil {
 		var se *StorageError
 		errors.As(e, &se)
+		if se.Field == "endpoint" {
+			return Config{}, errors.New("V2_DESKTOP_RELEASE_S3_ENDPOINT must be an https origin such as https://s3.example.com (http only for a loopback host)")
+		}
 		return Config{}, fmt.Errorf("%s is malformed", storageVariable(se.Field))
 	}
 	c.Storage = s
@@ -97,10 +96,12 @@ func storageVariable(field string) string {
 // RegistrationAvailable reports whether storage keys can be encrypted for the database.
 func RegistrationAvailable() bool { return pluginmarket.CredentialKeyAvailable() }
 
-// storageBinding ties sealed keys to the endpoint and bucket they were tested against, so keys
-// copied next to another endpoint in the database do not open.
+// storageBinding is the AES-GCM associated data of sealed storage keys: a purpose and format
+// version, so ciphertext sealed for another use of V2_MARKET_CREDENTIAL_KEY never opens here, and
+// the endpoint and bucket the keys were tested against, so keys copied next to another endpoint in
+// the database do not open either.
 func storageBinding(s Storage) string {
-	return "desktop-release-storage\x00" + s.Endpoint + "\x00" + s.Bucket
+	return "desktop-release-storage/v1/" + s.Endpoint + "/" + s.Bucket
 }
 
 // SealKeys encrypts s's access and secret key for storage at rest.
