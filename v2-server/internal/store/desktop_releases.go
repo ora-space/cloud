@@ -630,11 +630,6 @@ func (s *Store) GrantDesktopTicket(ctx context.Context, req DesktopTicketRequest
 		}
 		return grant, tx.Commit(ctx)
 	}
-	// Using up the quota is pressure too: a round in which nobody waited only because the last slot
-	// was just free still says nothing about room for more.
-	if limited && downloading+1 >= limit {
-		d.pressured = true
-	}
 	id, e := ticketID()
 	if e != nil {
 		return DesktopTicketGrant{}, e

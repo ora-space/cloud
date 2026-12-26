@@ -143,8 +143,8 @@ type Sample struct {
 
 // Evaluate decides the next quota after a full round of samples. It shrinks the quota when the
 // median download (failures count as infinitely slow) is over 1.5 times the target or at least half
-// the samples failed, grows it by the step when the median met the target and someone had to wait
-// or the quota was used up this round, and otherwise keeps it; the gap between the two lines keeps
+// the samples failed, grows it by the step when the median met the target and someone was told to
+// wait this round, and otherwise keeps it; the gap between the two lines keeps
 // the quota from oscillating. reason is empty when the quota does not change.
 func (s Settings) Evaluate(quota float64, samples []Sample, pressured bool) (next float64, reason string) {
 	if len(samples) == 0 {

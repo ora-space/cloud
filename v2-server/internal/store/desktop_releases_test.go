@@ -324,8 +324,19 @@ func TestDesktopQuotaAdjustsByRounds(t *testing.T) {
 		t.Fatalf("window after activation = %d", *d.Window)
 	}
 
-	// Two fast downloads that used up the quota: grow by the step.
+	// Two fast downloads that used up the quota, but nobody was told to wait: no growth.
 	x, y := f.grant(t, "x", "0.9.1"), f.grant(t, "y", "0.9.1")
+	f.report(t, x.Ticket, true, 5)
+	f.report(t, y.Ticket, true, 6)
+	if d := f.distribution(t); *d.Window != 2 || len(d.Adjustments) != 1 || d.Adjustments[0].Reason != desktoprelease.ReasonActivated {
+		t.Fatalf("full quota without waiting = %d %+v", *d.Window, d.Adjustments)
+	}
+
+	// Fast downloads while someone waited: grow by the step.
+	x, y = f.grant(t, "x2", "0.9.1"), f.grant(t, "y2", "0.9.1")
+	if w := f.grant(t, "w", "0.9.1"); w.Status != "wait" {
+		t.Fatalf("third install = %+v", w)
+	}
 	f.report(t, x.Ticket, true, 5)
 	f.report(t, y.Ticket, true, 6)
 	d := f.distribution(t)
@@ -349,6 +360,9 @@ func TestDesktopQuotaAdjustsByRounds(t *testing.T) {
 		t.Fatalf("clamped = %d %+v", *d.Window, d.Adjustments[0])
 	}
 	a, b, c := f.grant(t, "a", "0.9.1"), f.grant(t, "b", "0.9.1"), f.grant(t, "c", "0.9.1")
+	if w := f.grant(t, "d", "0.9.1"); w.Status != "wait" {
+		t.Fatalf("fourth install = %+v", w)
+	}
 	f.report(t, a.Ticket, true, 1)
 	f.report(t, b.Ticket, true, 1)
 	if d = f.distribution(t); *d.Window != 5 {
