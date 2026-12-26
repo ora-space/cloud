@@ -1,0 +1,2531 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Temporary v2 desktop releases",
+    "version": "1.0.0",
+    "description": "Ora desktop updates served by v2-server instead of GitHub. /api/v2/desktop-updates is public: desktops check for updates, take a download ticket, download through the server and report the download. /api/v2/desktop-releases is for signed-in users (web session or desktop bearer token) and is what an external admin tool uses to register and activate releases, tune the download quota, keep the storage and sign upload links. Installers live in a private S3-compatible bucket addressed path style and signed with AWS Signature Version 2; nothing in it is public, so every upload and download goes through a short-lived presigned link the server signs. Writes are limited to the accounts in V2_DESKTOP_RELEASE_MAINTAINERS; when it is empty every write answers 403 not_maintainer and management is read-only. Nothing here names a tenant."
+  },
+  "paths": {
+    "/api/v2/desktop-updates/latest": {
+      "get": {
+        "operationId": "latestDesktopUpdate",
+        "tags": [
+          "desktop-updates"
+        ],
+        "description": "Public: what a desktop checks for updates, in the format of the GitHub latest.json plus download.ticket. A check carrying install is recorded for the statistics.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "windows"
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "x86_64"
+          },
+          {
+            "name": "current",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The version the desktop runs."
+          },
+          {
+            "name": "install",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The desktop's random install id."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The active release has a package for this platform.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateManifest"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "No active release, or none for this platform."
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-updates/tickets": {
+      "post": {
+        "operationId": "requestDesktopDownloadTicket",
+        "tags": [
+          "desktop-updates"
+        ],
+        "description": "Public: asks to download the active release. Granted while fewer desktops than the quota are downloading; otherwise wait retryAfter seconds. An install holding a live ticket gets the same one.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Granted, or told to wait.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketGrant"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_ticket_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_not_active: not the active release (or no package for target); check again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-updates/tickets/{ticket}/report": {
+      "post": {
+        "operationId": "reportDesktopDownload",
+        "tags": [
+          "desktop-updates"
+        ],
+        "description": "Public: reports how a download went. Only the first report counts; repeats are accepted and ignored.",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketReport"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Recorded."
+          },
+          "400": {
+            "description": "invalid_ticket_report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "ticket_not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases": {
+      "get": {
+        "operationId": "listDesktopReleases",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Every release, newest version first.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "All releases in one page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "registerDesktopRelease",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Registers a release. It does not become active. Each package names its object key under the storage prefix; the server checks formats only and neither downloads the package nor verifies the signature. Needs configured storage.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Release"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_release (params.field names the field, e.g. packages.windows-x86_64.key or releaseNotes.versions[0].date) or invalid_json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "release_exists, storage_not_configured, or storage_credentials_unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/{version}": {
+      "parameters": [
+        {
+          "name": "version",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "deleteDesktopRelease",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Deletes a release that has never been active.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "release_not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "release_locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/active": {
+      "put": {
+        "operationId": "activateDesktopRelease",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Makes version the active release, or pauses updates when it is null. expected is the active release the caller saw. Activating resets the quota to its minimum.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Switched (or already so)."
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_release or invalid_json: the body is not one JSON object of known fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "release_not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "active_changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActiveChange"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/activations": {
+      "get": {
+        "operationId": "listDesktopActivations",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Every switch, newest first; the first item is the active release.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "All switches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivationList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/distribution": {
+      "get": {
+        "operationId": "getDesktopDistribution",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "The download quota, downloads in progress and recent, quota changes and installs by version.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Distribution"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/distribution/settings": {
+      "put": {
+        "operationId": "updateDesktopDistributionSettings",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Changes the quota parameters, with the revision last read.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved; the new download state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Distribution"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_distribution_settings (params.field, params.reason) or invalid_json: the body is not one JSON object of known fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "settings_changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DistributionSettingsInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/storage": {
+      "get": {
+        "operationId": "getDesktopStorage",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "The storage installers are uploaded to, without the secret key.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Storage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Storage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "registerDesktopStorage",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Registers or replaces the storage. The server uploads and reads back a test object with presigned links, then deletes every version of it, and saves only when that works. Omit secretKey to keep the registered one.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Storage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_storage (params.field), storage_unreachable (params.reason) or invalid_json: the body is not one JSON object of known fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_registrable (configured by the deployment, or no V2_MARKET_CREDENTIAL_KEY) or settings_changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StorageInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/uploads": {
+      "post": {
+        "operationId": "presignDesktopUpload",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Signs a 15-minute PUT link for one installer at a key the server derives from version and SHA-256. Send the body with exactly the returned headers (none today).",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadGrant"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_upload or invalid_json: the body is not one JSON object of known fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured, or release_locked when the version has been active; storage_credentials_unreadable: the registered keys no longer decrypt, register the storage again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/uploads/probe": {
+      "post": {
+        "operationId": "presignDesktopProbe",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Signs a PUT and a GET of a fresh <prefix>/_probe/connection-test-<random>.txt for a storage test. The gateway refuses presigned deletes; clean up with DELETE on this path.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeGrant"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured; storage_credentials_unreadable: the registered keys no longer decrypt, register the storage again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteDesktopProbe",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Removes a test object for good: the server lists its versions and delete markers and deletes each by version id. Only keys under <prefix>/_probe/ are accepted.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted, every version."
+          },
+          "400": {
+            "description": "invalid_key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured; storage_credentials_unreadable: the registered keys no longer decrypt, register the storage again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "storage_unreachable (params.reason)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/team-settings": {
+      "get": {
+        "operationId": "getDesktopTeamSettings",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Settings the admin tool shares across the team.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "saveDesktopTeamSettings",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Replaces the team settings, with the revision last read. Addresses are http(s); crates may carry sparse+.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_team_settings (params.field, params.reason) or invalid_json: the body is not one JSON object of known fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "settings_changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TeamSettingsInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/stats": {
+      "get": {
+        "operationId": "getDesktopStats",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Active installs from the update checks, cached until the next hour.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Statistics.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ]
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v2/desktop-updates/download": {
+      "get": {
+        "operationId": "downloadDesktopUpdate",
+        "tags": [
+          "desktop-updates"
+        ],
+        "description": "Public: the package url of the manifest. When install holds a live (unreported, unexpired) ticket for this version and platform, redirects to a 15-minute presigned GET of the package in the private bucket; the updater follows the redirect.",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "install",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the presigned download.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ticket_required: no live ticket for this install, version and platform; ask for a ticket",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_not_active: not the active release or no package for the platform (check again); storage_not_configured; storage_credentials_unreadable: the registered keys no longer decrypt, register the storage again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/downloads/sign": {
+      "post": {
+        "operationId": "signDesktopDownload",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Signs a 15-minute GET of one object under the storage prefix, so the admin tool can check an upload before registering it.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSignRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_key or invalid_json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: the caller is not in V2_DESKTOP_RELEASE_MAINTAINERS (an empty list denies everyone)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured; storage_credentials_unreadable: the registered keys no longer decrypt, register the storage again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "desktopToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A desktop token (see desktop-login.openapi.json)."
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "ora_session"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "params",
+          "requestId"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateManifest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1"
+          },
+          "notes": {
+            "type": "string",
+            "description": "Always \"Ora v<version>\": the updater requires a string here."
+          },
+          "pub_date": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "platforms": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "signature": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url",
+                "signature"
+              ]
+            },
+            "description": "Only the platform asked for, keyed <target>-<arch>. url is this server's /api/v2/desktop-updates/download for that platform and install."
+          },
+          "download": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "ticket": {
+                "type": "boolean",
+                "enum": [
+                  true
+                ]
+              }
+            },
+            "required": [
+              "ticket"
+            ]
+          },
+          "ora_release_notes": {
+            "$ref": "#/components/schemas/OraReleaseNotes"
+          }
+        },
+        "required": [
+          "version",
+          "notes",
+          "pub_date",
+          "platforms",
+          "download"
+        ]
+      },
+      "TicketRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "install": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1"
+          },
+          "target": {
+            "type": "string",
+            "example": "windows-x86_64"
+          }
+        },
+        "required": [
+          "install",
+          "version",
+          "target"
+        ]
+      },
+      "TicketGrant": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "granted"
+                ]
+              },
+              "ticket": {
+                "type": "string",
+                "pattern": "^t_[A-Za-z0-9_-]+$"
+              },
+              "expiresAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "status",
+              "ticket",
+              "expiresAt"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "wait"
+                ]
+              },
+              "retryAfter": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Seconds before asking again."
+              }
+            },
+            "required": [
+              "status",
+              "retryAfter"
+            ]
+          }
+        ]
+      },
+      "TicketReport": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "result": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "durationMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "From the first request until the package is downloaded and its signature verified, excluding writing to disk."
+          },
+          "error": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,40}$",
+            "description": "timeout, network, http_<status>, size_mismatch or signature."
+          }
+        },
+        "required": [
+          "result"
+        ]
+      },
+      "Package": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$",
+            "description": "Object key in the bucket: <prefix>/<version>/…/<installer file named after the version>."
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Content of the updater .sig file."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "key",
+          "signature",
+          "sha256",
+          "size"
+        ]
+      },
+      "ReleaseInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{7,64}$"
+          },
+          "releaseNotes": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OraReleaseNotes"
+              }
+            ],
+            "nullable": true,
+            "description": "Null or absent for no notes."
+          },
+          "packages": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Package"
+            }
+          }
+        },
+        "required": [
+          "version",
+          "packages"
+        ]
+      },
+      "Release": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "everActive": {
+            "type": "boolean",
+            "description": "Has been active, so it cannot be deleted and no new package can be uploaded for its version."
+          },
+          "releaseNotes": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OraReleaseNotes"
+              }
+            ],
+            "nullable": true
+          },
+          "packages": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Package"
+            }
+          },
+          "createdBy": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "version",
+          "active",
+          "everActive",
+          "releaseNotes",
+          "packages",
+          "createdBy",
+          "createdAt"
+        ]
+      },
+      "ReleaseList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            }
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "ActiveChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1",
+            "nullable": true
+          },
+          "expected": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1",
+            "nullable": true
+          }
+        },
+        "required": [
+          "version",
+          "expected"
+        ]
+      },
+      "Activation": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1",
+            "nullable": true
+          },
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "actor",
+          "at"
+        ]
+      },
+      "ActivationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Activation"
+            }
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "DistributionSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "fixed",
+              "off"
+            ]
+          },
+          "minConcurrent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "maxConcurrent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "fixedConcurrent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "targetSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600
+          },
+          "ticketTtlSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 86400
+          },
+          "retryMinSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 21600
+          },
+          "retryMaxSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 21600
+          },
+          "sampleSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "increaseStep": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "decreaseFactor": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 0.95
+          }
+        },
+        "required": [
+          "mode",
+          "minConcurrent",
+          "maxConcurrent",
+          "fixedConcurrent",
+          "targetSeconds",
+          "ticketTtlSeconds",
+          "retryMinSeconds",
+          "retryMaxSeconds",
+          "sampleSize",
+          "increaseStep",
+          "decreaseFactor"
+        ]
+      },
+      "DistributionSettingsInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "settings": {
+            "type": "object",
+            "description": "DistributionSettings; omitted fields keep their value."
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "settings",
+          "revision"
+        ]
+      },
+      "Download": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ticket": {
+            "type": "string"
+          },
+          "install": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed",
+              "expired"
+            ],
+            "description": "Absent while downloading."
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "durationMs": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "issuedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "ticket",
+          "install",
+          "version",
+          "issuedAt"
+        ]
+      },
+      "Distribution": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/DistributionSettings"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "updatedBy": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "active": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1",
+            "nullable": true
+          },
+          "window": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Current quota; null in mode off."
+          },
+          "downloading": {
+            "type": "integer"
+          },
+          "waiting": {
+            "type": "integer"
+          },
+          "medianMs": {
+            "type": "integer",
+            "nullable": true
+          },
+          "packageSize": {
+            "type": "integer",
+            "nullable": true
+          },
+          "totals": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true
+              },
+              "granted": {
+                "type": "integer"
+              },
+              "succeeded": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "expired": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "since",
+              "granted",
+              "succeeded",
+              "failed",
+              "expired"
+            ]
+          },
+          "history": {
+            "type": "array",
+            "description": "The last hour, one point per minute.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "window": {
+                  "type": "integer",
+                  "nullable": true
+                },
+                "downloading": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "at",
+                "window",
+                "downloading"
+              ]
+            }
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Download"
+            }
+          },
+          "adjustments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "from": {
+                  "type": "integer"
+                },
+                "to": {
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "from",
+                "to",
+                "reason"
+              ]
+            }
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "type": "string"
+                },
+                "installs": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "version",
+                "installs"
+              ]
+            }
+          }
+        },
+        "required": [
+          "settings",
+          "revision",
+          "active",
+          "window",
+          "downloading",
+          "waiting",
+          "medianMs",
+          "packageSize",
+          "totals",
+          "history",
+          "recent",
+          "adjustments",
+          "versions"
+        ]
+      },
+      "Storage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "file",
+              "registered"
+            ],
+            "nullable": true
+          },
+          "endpoint": {
+            "type": "string",
+            "description": "Origin of the S3-compatible gateway; objects are <endpoint>/<bucket>/<key>."
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Object key prefix; never empty: \"desktop\" until storage is configured with another prefix."
+          },
+          "accessKeyHint": {
+            "type": "string",
+            "description": "The last four characters of the access key. The secret key is never returned."
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "updatedBy": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "registrable": {
+            "type": "boolean"
+          },
+          "credentialsUnreadable": {
+            "type": "boolean",
+            "description": "The registered keys no longer decrypt (V2_MARKET_CREDENTIAL_KEY lost or replaced); register the storage again."
+          }
+        },
+        "required": [
+          "configured",
+          "source",
+          "endpoint",
+          "bucket",
+          "prefix",
+          "revision",
+          "registrable",
+          "credentialsUnreadable"
+        ]
+      },
+      "StorageInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "default": "desktop",
+            "description": "Object key prefix; omitted or empty means \"desktop\"."
+          },
+          "accessKey": {
+            "type": "string"
+          },
+          "secretKey": {
+            "type": "string",
+            "description": "Omit to keep the registered secret key."
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket",
+          "accessKey",
+          "revision"
+        ]
+      },
+      "SignedRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "method",
+          "url",
+          "headers"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "GET"
+            ]
+          },
+          "url": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today: Content-Type is signed empty."
+          }
+        }
+      },
+      "UploadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1"
+          },
+          "file": {
+            "type": "string",
+            "example": "Ora_0.9.2_x64-setup.exe"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "version",
+          "file",
+          "sha256",
+          "size"
+        ]
+      },
+      "UploadGrant": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "method",
+          "url",
+          "headers",
+          "expiresAt"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "<prefix>/<version>/<sha256[:12]>/<file>"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "GET"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "Presigned with Signature Version 2 query parameters (AWSAccessKeyId, Expires, Signature)."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ProbeGrant": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "upload",
+          "download",
+          "expiresAt"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "<prefix>/_probe/connection-test-<random>.txt"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/SignedRequest"
+          },
+          "download": {
+            "$ref": "#/components/schemas/SignedRequest"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Sources": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "npm": {
+            "type": "string"
+          },
+          "crates": {
+            "type": "string"
+          },
+          "rustup": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "npm",
+          "crates",
+          "rustup"
+        ]
+      },
+      "TeamSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "intranet": {
+            "$ref": "#/components/schemas/Sources"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "updatedBy": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "intranet",
+          "revision"
+        ]
+      },
+      "TeamSettingsInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "intranet": {
+            "$ref": "#/components/schemas/Sources"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "intranet",
+          "revision"
+        ]
+      },
+      "Stats": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "range": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+            "maxLength": 64,
+            "example": "0.9.1",
+            "nullable": true
+          },
+          "now": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "type": "integer"
+              },
+              "activeYesterday": {
+                "type": "integer",
+                "nullable": true
+              },
+              "week": {
+                "type": "integer"
+              },
+              "thisHour": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "activeYesterday",
+              "week",
+              "thisHour"
+            ]
+          },
+          "hours": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "active": {
+                  "type": "integer",
+                  "description": "Installs that checked in the 24 hours up to this hour."
+                },
+                "checked": {
+                  "type": "integer",
+                  "description": "Installs that checked during this hour."
+                }
+              },
+              "required": [
+                "at",
+                "active",
+                "checked"
+              ]
+            }
+          },
+          "versions": {
+            "type": "array",
+            "description": "Last 24 hours, regardless of the version filter.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "version",
+                "active"
+              ]
+            }
+          }
+        },
+        "required": [
+          "range",
+          "version",
+          "now",
+          "hours",
+          "versions"
+        ]
+      },
+      "SignedLink": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "method",
+          "url",
+          "headers",
+          "expiresAt"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "GET"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "Presigned with Signature Version 2 query parameters (AWSAccessKeyId, Expires, Signature)."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DownloadSignRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+          }
+        }
+      },
+      "OraReleaseNotes": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "versions"
+        ],
+        "description": "The update manifest's ora_release_notes object, the same one desktop builds write into latest.json. Desktops hide all notes when any rule is broken, so registration enforces the rules.",
+        "properties": {
+          "schema": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "versions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "description": "At most 10 distinct stable versions, including the release's own stable version.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "date",
+                "entries"
+              ],
+              "properties": {
+                "version": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+                },
+                "date": {
+                  "type": "string",
+                  "format": "date",
+                  "description": "A real calendar date, YYYY-MM-DD."
+                },
+                "entries": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 50,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "category",
+                      "zh-CN",
+                      "en-US"
+                    ],
+                    "properties": {
+                      "category": {
+                        "type": "string",
+                        "enum": [
+                          "important",
+                          "feature",
+                          "improvement",
+                          "fix"
+                        ]
+                      },
+                      "zh-CN": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "description": "Plain text, at most 500 code points, not blank, no control, bidi or line-separator characters, no lone surrogates."
+                      },
+                      "en-US": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "description": "Plain text, at most 500 code points, not blank, no control, bidi or line-separator characters, no lone surrogates."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

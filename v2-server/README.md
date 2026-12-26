@@ -42,6 +42,9 @@ V2_LOGIN=email go run .                # 开发模式，监听 127.0.0.1:8090
 | `V2_MODEL_BASE_URL` / `V2_MODEL_API_KEY` / `V2_MODEL_NAME` | 未设置 | 可选的一组 HTTPS OpenAI 兼容 provider；必须同时设置，OpenCode 与纯模型共用，清单只公开模型名称与版本 |
 | `V2_ANTHROPIC_MODEL_BASE_URL` / `V2_ANTHROPIC_MODEL_API_KEY` / `V2_ANTHROPIC_MODEL_NAME` | 未设置 | 可选的一组 HTTPS Anthropic 兼容 provider（Messages API，base URL 写到 `/v1`，如 `https://api.anthropic.com/v1`）；必须同时提供地址、凭据和模型名，只供 Claude Code 使用。使用 Bearer 网关时以 `V2_ANTHROPIC_MODEL_AUTH_TOKEN` 代替 `V2_ANTHROPIC_MODEL_API_KEY`，二者不能同时配置；Claude Code 的 base URL 若以 `/compatible` 结尾，这里填 `/compatible/v1` |
 | `V2_MODEL_IDLE_TIMEOUT` / `V2_MODEL_MAX_DURATION` | `2m` / `30m` | 单次上游模型请求的空闲超时和总上限，两种协议共用；必须为正 duration，空闲超时不能大于总上限。连续这么久收不到上游数据、或总时长到上限时中止响应，Agent 收到的是失败而不是正常结束的流；总上限切断后这一轮不再放行重发，空闲超时切断后只放行 1 次，这一轮按失败结束并显示原因 |
+| `V2_DESKTOP_RELEASE_S3_ENDPOINT` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` | 空 | 放 desktop 安装包的私有 S3 兼容存储，由部署统一配置。`ENDPOINT` 只写协议和主机（如 `https://s3.example.com`），必须是 https（只有回环地址 `127.0.0.0/8`、`::1`、`localhost` 可用 http，供测试和本地开发）：desktop 经本服务跳转到存储下载，不跟随从 https 到 http 的跳转，http 存储会让所有下载失败；对象按路径式 `<endpoint>/<bucket>/<key>` 访问，请求用 AWS Signature Version 2 签名；配了 `ENDPOINT` 就必须同时配齐 `BUCKET`、`ACCESS_KEY`、`SECRET_KEY`，只配一部分（包括没有 `ENDPOINT` 却配了其他项）拒绝启动。配了以后外部管理工具只能查看存储、不能改；不配则可以经 `PUT /api/v2/desktop-releases/storage` 登记（需要 `V2_MARKET_CREDENTIAL_KEY`），见下文「desktop 更新与发布」。启动日志只记存储来源（`file` / `database` / `none`），不记密钥 |
+| `V2_DESKTOP_RELEASE_S3_PREFIX` | `desktop` | 对象键前缀，不能为空（空即 `desktop`）：安装包放在 `<prefix>/<version>/…`，测试对象放在 `<prefix>/_probe/` |
+| `V2_DESKTOP_RELEASE_MAINTAINERS` | 空 | 逗号分隔的账号 UUID，只有这些账号能登记、切换版本和改设置，其他已登录账号只能查看（`403 not_maintainer`）。空表示谁都不能改，发布管理只读，启动日志会提示。不是 UUID 拒绝启动 |
 
 测试需要 `TEST_DATABASE_URL`（任意可建 schema 的库），每个测试用独立的 schema：
 
@@ -116,6 +119,7 @@ seed 在 [`demo/`](demo/README.md)：`env.go` 是上表和重置、准备本地 
 | `GET /auth/callback/{provider}` | Gateway | 跳转式登录（`huawei-idaas`）回来的地址：核对登录尝试 Cookie（https 下为 `__Host-ora_login`、`Path=/`，防止兄弟子域种入别人的尝试；http 下为只发往这个路径的 `ora_login`）里的登录尝试（内存里，10 分钟、只能用一次；最多 10000 条，满了挤掉最早的，所以灌满它只会让别人未完成的登录重来，不会拒绝新登录）和 `state`，向提供方换取身份，按 `source`+`subject`（IDaaS 为 `huawei-corp`+`uuid`）找或建账号、刷新显示名，签会话后 303 回到发起登录时的 `returnTo`。失败一律 303 到 `/?login_error=failed\|unavailable\|disabled`，日志只记步骤和对方错误码。`POST /auth/login` 对跳转式方式返回提供方的登录地址，`returnTo` 不出现在其中；回调地址只由 `V2_PUBLIC_URL` 得出 |
 | `POST /auth/logout` | Gateway | 吊销会话，`204`；`Origin` 是别的站点时 `403 origin_mismatch` |
 | `POST /auth/desktop/approve`、`POST /auth/desktop/deny`、`POST /auth/desktop/token`、`POST /auth/desktop/logout` | 契约之外 | desktop 登录，见下文「desktop 登录」 |
+| `GET /api/v2/desktop-updates/latest` 等、`/api/v2/desktop-releases/*` | 契约之外 | desktop 更新与发布，见下文「desktop 更新与发布」 |
 | `GET /api/v1/me` | 契约 | 当前用户；无会话 `401 unauthenticated`。契约禁止额外字段，当前用户的角色从 `GET /api/v1/me/tenants` 的 `role` 读取 |
 | `GET /api/v1/me/tenants` | 契约 | 当前用户所在租户，一页返回全部，`nextCursor` 为空 |
 | `GET /api/v1/tenants/{tid}/members` | 契约 | 当前用户所在工作区成员，一页返回全部，按显示名排序；非成员与非法租户 id 都是 `404 not_found` |
@@ -177,6 +181,43 @@ Ora desktop 经系统浏览器和本机回环地址登录（A6 D6，RFC 8252）�
 | `POST /auth/desktop/logout` | 吊销本请求 `Bearer` 头里的这一个令牌，`204`；令牌已不存在也是 `204`。没有合法的 `Bearer` 头 `401`。网页会话和其他设备的令牌不受影响 |
 
 令牌是 `ora_dt_` 加 43 个 base64url 字符，库里和网页会话在同一张 `sessions` 表、只存 SHA-256，`kind` 区分两种：网页会话只认 Cookie、登录后固定 7 天到期；desktop 令牌只认 `Authorization` 头，连续 30 天没用才过期（最近使用时间最多一小时刷新一次，刷新后一小时内的使用不记，所以实际在最后一次使用后 30 天减 1 小时到 30 天之间过期），没有绝对上限、不轮换。网页登出不影响 desktop 令牌，desktop 登出也不影响网页会话。授权码只在内存，最多 10000 条，满了挤掉最早的；重启后进行中的授权要重新点「允许」。
+
+### desktop 更新与发布
+
+desktop 可以从 v2-server 而不是 GitHub 取更新，发布由外部管理工具经 `/api/v2/desktop-releases` 完成。接口由独立候选契约 [`desktop-releases.openapi.json`](desktop-releases.openapi.json) 描述；都不带租户，整个部署只有一套 desktop 版本。
+
+desktop 这边（公开，不需要登录）：
+
+| 路由 | 行为 |
+|---|---|
+| `GET /api/v2/desktop-updates/latest?target=&arch=&current=&install=` | 生效版本有这个平台的包时 `200`，格式同 GitHub Release 里的 `latest.json`（`platforms` 只含所问平台；`url` 是本服务的 `/api/v2/desktop-updates/download?version=&target=&arch=&install=`，主机取 `V2_PUBLIC_URL`，没配时取请求的 `Host`，不看 `X-Forwarded-*`），另加 `"download": {"ticket": true}` 让 desktop 先领下载名额。日志沿用公开版清单的约定：`notes` 固定是字符串 `Ora v<version>`（updater 把它当字符串解析，类型不对整份清单作废），登记了日志时另带 `ora_release_notes`，没有别的日志字段；没有生效版本、或生效版本没有这个平台的包时 `204`。带合法 `install`（desktop 安装时生成的随机标识）的检查按小时记一条，用于活跃统计；记录失败不影响应答 |
+| `POST /api/v2/desktop-updates/tickets` | `{install, version, target}`。正在下载的人数没到名额时发票 `{status:"granted", ticket, expiresAt}`，否则 `{status:"wait", retryAfter}`（秒，按排队人数和近期下载耗时估计，带随机抖动）；票只在未过期且未上报时有效：同一 `install` 手里有同一版本、同一平台的有效票时拿回同一张，否则（换了版本、或已经上报过）发新票，同样受名额限制。只有有效票数低于当前名额时才发新票；调低名额不收回已发的票。`version` 不是生效版本或没有这个平台的包 `409 version_not_active`（desktop 应重新检查）；字段不合法 `400 invalid_ticket_request`；多余字段忽略 |
+| `GET /api/v2/desktop-updates/download?version=&target=&arch=&install=` | 这个 `install` 持有这个版本、这个平台未上报且未过期的票时 `302`，`Location` 是包在私有桶里 15 分钟有效的预签名 GET（`Cache-Control: no-store`），updater 自动跟随跳转；没有这样的票 `403 ticket_required`；不是生效版本或没有这个平台的包 `409 version_not_active` |
+| `POST /api/v2/desktop-updates/tickets/{ticket}/report` | `{result: succeeded\|failed, bytes, durationMs, error}`，`204`；只有第一次上报计数，之后重复上报照收不计；票过期后才到的上报只留作参考，不改已记下的结果（过期算失败），也不参与名额调整；票不存在 `404 ticket_not_found`，字段不合法 `400 invalid_ticket_report` |
+
+名额默认按下载耗时自动调整（加性增、乘性减）：每发出 `sampleSize` 张票算一轮，一轮里失败或过期达到一半及以上、或耗时中位数超过 `targetSeconds` 的 1.5 倍就乘 `decreaseFactor`，中位数不超过目标且这一轮确实有人排队才加 `increaseStep`，都在 `minConcurrent`～`maxConcurrent` 之间；也可以固定（`fixed`）或关闭（`off`，不限）。票过 `ticketTtlSeconds` 没上报算过期，在下次有人领票、上报或查看时顺手结算，没有后台任务。切换生效版本时名额回到下限重新调；暂停（生效版本设为空）不重置。下载票保留 30 天，检查记录保留 90 天，过期的在写入时顺手删除。
+
+存储桶是私有的，不开公开读：桶里的对象只能凭服务端签的短时链接访问。上传和下载用 Signature Version 2 预签名链接（查询参数 `AWSAccessKeyId`、`Expires`、`Signature`，Content-Type 按空签名，所以上传时不用带特定 Content-Type）；存储网关不接受预签名的 DELETE 和列举，删除和列举由服务端自己用 `Authorization: AWS <AK>:<签名>` 头签名完成。桶开了版本控制，删除测试对象时服务端先列出这个键的全部版本和删除标记，再逐个按 `versionId` 删掉，不留删除标记。
+
+`install` 是 desktop 自己生成的随机标识，不对应任何人：检查记录、统计表、下载票里只有它和版本、时间，不存账号 id 和 IP，也不把它与账号或 IP 关联，日志里不写它。统计接口只返回聚合数；下载页的最近下载列出 `install`，供维护者看单次下载的结果。
+
+外部管理工具这边（会话或 desktop 令牌。写操作只对 `V2_DESKTOP_RELEASE_MAINTAINERS` 名单里的账号开放，否则 `403 not_maintainer`；名单为空时谁都不能写，读只要求登录）：
+
+| 路由 | 行为 |
+|---|---|
+| `GET /api/v2/desktop-releases`、`POST` 同路径 | 列出全部版本（版本号从新到旧）；登记一个版本 `201`，不会自动生效。各平台给 `key`（对象键，必须是 `<prefix>/<version>/…/<以这个版本命名的安装包文件>`）、`signature`、`sha256`、`size`；`releaseNotes` 是清单的 `ora_release_notes` 对象（没有日志就省略或 `null`），按 desktop 客户端的规则校验：`schema` 为 1，最多 10 个不重复的正式版本且必须含本版本的正式版本，每版 1～50 条，日期真实存在，分类是 `important`/`feature`/`improvement`/`fix`，中英文都必填、不能只有空白、不超过 500 个码点、不含控制字符、双向控制字符、行分隔符和孤立代理项，不认识的字段也拒绝。只校验格式，不下载包也不验签。不合格 `400 invalid_release`，`params.field` 指出字段（如 `packages.windows-x86_64.key`、`releaseNotes.versions[0].date`）；`409 release_exists`，还没有可用存储时 `409 storage_not_configured`。登记后的版本不可修改（没有修改接口）：要换包或改日志就登记新版本 |
+| `DELETE /api/v2/desktop-releases/{version}` | 删除从没生效过的版本 `204`；生效过的 `409 release_locked`；`404 release_not_found` |
+| `PUT /api/v2/desktop-releases/active` | `{version, expected}`：`version` 为空表示暂停更新；`expected` 是调用方看到的当前生效版本，不符 `409 active_changed`，防止两个人互相覆盖 |
+| `GET /api/v2/desktop-releases/activations` | 全部切换记录，新的在前 |
+| `GET /api/v2/desktop-releases/distribution`、`PUT .../distribution/settings` | 名额、下载中与排队人数、最近一小时曲线、最近下载、名额调整记录、各版本安装数；改名额参数带 `revision`，不符 `409 settings_changed`，越界 `400 invalid_distribution_settings`（`params.field`、`params.reason`） |
+| `GET /api/v2/desktop-releases/storage`、`PUT` 同路径 | 查看存储（不返回 secret key，access key 只显示末 4 位）；登记或替换存储（`{endpoint, bucket, prefix, accessKey, secretKey, revision}`，`endpoint` 规则同环境变量，http 非回环地址 `400 invalid_storage`（`field: endpoint`）；`prefix` 省略或为空时用 `desktop`），服务端先用预签名链接试传、读回并比对一个测试对象，再删掉它的全部版本，成功才保存，密钥用 `V2_MARKET_CREDENTIAL_KEY` 加密入库；不填 `secretKey` 沿用已登记的。部署配了 `V2_DESKTOP_RELEASE_S3_*` 或没有 `V2_MARKET_CREDENTIAL_KEY` 时 `409 storage_not_registrable`；格式不合法 `400 invalid_storage`；试传失败 `400 storage_unreachable`（`params.reason`） |
+| `POST /api/v2/desktop-releases/uploads` | `{version, file, sha256, size}`，返回 `{key, method:"PUT", url, headers, expiresAt}`：15 分钟有效的预签名 PUT，上传时只带 `headers` 里的头（目前为空），对象键由服务端定为 `<prefix>/<version>/<sha256 前 12 位>/<file>`；`file` 必须是 `Ora_<version>_….exe` 这类安装包文件名。生效过的版本 `409 release_locked`；没有可用存储 `409 storage_not_configured` |
+| `POST /api/v2/desktop-releases/downloads/sign` | `{key}`（前缀下的对象键），返回 15 分钟有效的预签名 GET `{key, method:"GET", url, headers, expiresAt}`，供管理工具登记前下载核对；键不合法 `400 invalid_key` |
+| `POST /api/v2/desktop-releases/uploads/probe`、`DELETE /api/v2/desktop-releases/uploads/probe?key=` | 签一对 PUT / GET 链接 `{key, upload, download, expiresAt}`，对象是 `<prefix>/_probe/connection-test-<随机>.txt`，供管理工具自己测存储；测完用 `DELETE` 让服务端删掉这个键的全部版本 `204`，只接受 `<prefix>/_probe/` 下的键（否则 `400 invalid_key`），存储出错 `502 storage_unreachable` |
+| `GET /api/v2/desktop-releases/team-settings`、`PUT` 同路径 | 管理工具在团队内共享的设置（内网 npm、crates、rustup 源），带 `revision` |
+| `GET /api/v2/desktop-releases/stats?range=24h\|7d\|30d&version=` | 按更新检查算的活跃安装数：每小时的「过去 24 小时活跃」和「这一小时检查过」，当前活跃、昨天同一时刻、本周、各版本分布（各版本分布不受 `version` 过滤）；结果缓存到下一个整点 |
+
+`V2_MARKET_CREDENTIAL_KEY` 丢了或换了时，已登记存储的密钥解不开：查看存储时 `credentialsUnreadable: true`，登记版本、上传、签下载链接、desktop 下载都返回 `409 storage_credentials_unreadable`，维护者重新登记存储即可；更新检查和领票不受影响。密钥加密时绑定用途 `desktop-release-storage/v1` 以及存储地址和桶，换一处就解不开。
 
 ### 用户技能
 

@@ -24,6 +24,7 @@ import (
 	"github.com/wanglongan587/cloud/v2-server/internal/agentruntime"
 	"github.com/wanglongan587/cloud/v2-server/internal/boot"
 	"github.com/wanglongan587/cloud/v2-server/internal/completiontool"
+	"github.com/wanglongan587/cloud/v2-server/internal/desktoprelease"
 	"github.com/wanglongan587/cloud/v2-server/internal/execution"
 	"github.com/wanglongan587/cloud/v2-server/internal/executionruntime"
 	"github.com/wanglongan587/cloud/v2-server/internal/idaas"
@@ -94,6 +95,10 @@ func runWithListener(addr, dbURL string, cleanup, fixture, testFixtures bool, li
 		return e
 	}
 	selfServe, e := parseSelfServeTeams(os.Getenv("V2_SELF_SERVE_TEAMS"))
+	if e != nil {
+		return e
+	}
+	releases, e := desktoprelease.ConfigFromEnv(os.Getenv)
 	if e != nil {
 		return e
 	}
@@ -206,6 +211,9 @@ func runWithListener(addr, dbURL string, cleanup, fixture, testFixtures bool, li
 			db.Close()
 		}
 	}()
+	if e := logDesktopReleases(ctx, db, releases); e != nil {
+		return e
+	}
 	projects, e := projectrepos.New(db, projectrepos.Options{Root: filepath.Join(base, "repositories"), CredentialKey: os.Getenv("V2_MARKET_CREDENTIAL_KEY")})
 	if e != nil {
 		return e
@@ -404,6 +412,7 @@ func runWithListener(addr, dbURL string, cleanup, fixture, testFixtures bool, li
 		TaskWorkflows:         taskWorkflows,
 		Deliveries:            delivery,
 		MaxPatchBytes:         maxPatch,
+		DesktopReleases:       releases,
 		// The signal context ends with the process, before the database pool is closed.
 		Context: ctx,
 	}, workflowRuns)
@@ -456,6 +465,24 @@ func runWithListener(addr, dbURL string, cleanup, fixture, testFixtures bool, li
 	}
 	if e := <-errs; !errors.Is(e, http.ErrServerClosed) {
 		return e
+	}
+	return nil
+}
+
+// logDesktopReleases names where desktop installers are stored (the deployment's configuration,
+// the database, or nowhere yet) and how many maintainers are listed; never a key.
+func logDesktopReleases(ctx context.Context, db *store.Store, c desktoprelease.Config) error {
+	source := "none"
+	if c.Storage != nil {
+		source = "file"
+	} else if _, e := db.DesktopStorage(ctx); e == nil {
+		source = "database"
+	} else if !errors.Is(e, store.ErrNotFound) {
+		return e
+	}
+	slog.Info("desktop releases", "storage", source, "maintainers", len(c.Maintainers))
+	if len(c.Maintainers) == 0 {
+		slog.Warn("desktop releases: no maintainers: release management is read-only; set V2_DESKTOP_RELEASE_MAINTAINERS to allow changes")
 	}
 	return nil
 }
