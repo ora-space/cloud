@@ -90,6 +90,14 @@ func TestPresignedLinksWorkAgainstAPrivateVersionedBucket(t *testing.T) {
 	if res := do("GET", s.Presign("GET", key, time.Minute, now).URL, ""); res.StatusCode != 200 {
 		t.Fatalf("get = %d", res.StatusCode)
 	}
+	// Clients send whatever Content-Type their HTTP library picks; the link still works.
+	typed, _ := http.NewRequest("PUT", s.Presign("PUT", key, time.Minute, now).URL, strings.NewReader("typed"))
+	typed.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if res, e := http.DefaultClient.Do(typed); e != nil || res.StatusCode != 200 {
+		t.Fatalf("put with a Content-Type = %v %v", res, e)
+	} else {
+		res.Body.Close()
+	}
 	if res := do("GET", f.URL+"/ora/"+key, ""); res.StatusCode != 403 {
 		t.Fatalf("anonymous get = %d, want 403", res.StatusCode)
 	}

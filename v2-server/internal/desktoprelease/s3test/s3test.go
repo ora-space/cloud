@@ -259,7 +259,13 @@ func (s *Server) verify(r *http.Request) string {
 	if len(subs) > 0 {
 		resource += "?" + strings.Join(subs, "&")
 	}
-	toSign := r.Method + "\n" + r.Header.Get("Content-MD5") + "\n" + r.Header.Get("Content-Type") + "\n" + date + "\n"
+	md5, contentType := r.Header.Get("Content-MD5"), r.Header.Get("Content-Type")
+	if r.Header.Get("Authorization") == "" {
+		// Like the gateway, presigned links are checked with Content-MD5 and Content-Type empty,
+		// whatever the request carries.
+		md5, contentType = "", ""
+	}
+	toSign := r.Method + "\n" + md5 + "\n" + contentType + "\n" + date + "\n"
 	for _, h := range amz {
 		toSign += h + "\n"
 	}
