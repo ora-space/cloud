@@ -83,7 +83,8 @@ Keep configuration and secrets in protected process-manager configuration, outsi
 - `V2_PLUGIN_MARKETPLACE_BRANCH` and `V2_PLUGIN_MARKETPLACE_INTERVAL`: used only with the official
   source enabled; defaults are main and 5m.
 - `V2_DESKTOP_RELEASE_S3_*`: optional private S3-compatible storage for desktop installers.
-  `ENDPOINT` (scheme and host only), `BUCKET`, `ACCESS_KEY` and `SECRET_KEY` must be set together,
+  `ENDPOINT` (scheme and host only; https, except for a loopback host, because desktops do not
+  follow an https-to-http redirect), `BUCKET`, `ACCESS_KEY` and `SECRET_KEY` must be set together,
   plus optional `PREFIX` (default `desktop`; see the service README); a partial configuration
   refuses to start. Objects are addressed path style and requests are signed with AWS Signature
   Version 2. Keep the bucket private, without public read: desktops and the admin tool only get
@@ -94,8 +95,9 @@ Keep configuration and secrets in protected process-manager configuration, outsi
   storage host to `NO_PROXY`. Desktops must reach the storage endpoint directly to download.
   When unset, an external admin tool may register the storage, with its keys sealed by
   `V2_MARKET_CREDENTIAL_KEY`, which must then be kept stable as well.
-- `V2_DESKTOP_RELEASE_MAINTAINERS`: optional comma-separated account UUIDs allowed to publish and
-  activate desktop releases; when unset every signed-in account may.
+- `V2_DESKTOP_RELEASE_MAINTAINERS`: comma-separated account UUIDs allowed to publish and activate
+  desktop releases and change storage and quota. When unset nobody may: release management is
+  read-only, and startup logs a warning.
 - `V2_MODEL_*` / `V2_ANTHROPIC_MODEL_*`: see the service README for model connections.
   Changing model connections or credential bindings may prevent
   existing conversations from continuing; notify users and start new conversations while retaining history.
