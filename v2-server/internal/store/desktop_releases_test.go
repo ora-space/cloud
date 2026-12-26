@@ -31,10 +31,10 @@ func (f *desktopFixture) register(t *testing.T, version string, targets ...strin
 	}
 	packages := map[string]desktoprelease.Package{}
 	for _, target := range targets {
-		packages[target] = desktoprelease.Package{URL: "https://s3.example.com/ora/" + version + "/" + target, Signature: "sig-" + version, SHA256: strings.Repeat("b", 64), Size: 46137344}
+		packages[target] = desktoprelease.Package{Key: "desktop/" + version + "/" + target + "/Ora_" + version + "_setup.exe", Signature: "sig-" + version, SHA256: strings.Repeat("b", 64), Size: 46137344}
 	}
 	r := desktoprelease.Release{Version: version, Packages: packages}
-	if e := r.Normalize(); e != nil {
+	if e := r.Normalize("desktop"); e != nil {
 		t.Fatal(e)
 	}
 	got, e := f.store.CreateDesktopRelease(f.ctx, r, f.actor, f.now)
@@ -103,7 +103,7 @@ func TestDesktopReleaseLifecycle(t *testing.T) {
 	f.register(t, "0.9.0")
 	f.register(t, "0.10.0")
 	if _, e := f.store.CreateDesktopRelease(f.ctx, desktoprelease.Release{Version: "0.9.0", ReleaseNotes: json.RawMessage(`{}`),
-		Packages: map[string]desktoprelease.Package{"windows-x86_64": {URL: "https://x.example.com/a", Signature: "s", SHA256: strings.Repeat("c", 64), Size: 1}}}, f.actor, f.now); !errors.Is(e, store.ErrDesktopReleaseExists) {
+		Packages: map[string]desktoprelease.Package{"windows-x86_64": {Key: "desktop/0.9.0/Ora_0.9.0_setup.exe", Signature: "s", SHA256: strings.Repeat("c", 64), Size: 1}}}, f.actor, f.now); !errors.Is(e, store.ErrDesktopReleaseExists) {
 		t.Fatalf("duplicate = %v", e)
 	}
 	list, e := f.store.DesktopReleases(f.ctx)
@@ -132,18 +132,10 @@ func TestDesktopReleaseLifecycle(t *testing.T) {
 		t.Fatalf("activations = %+v %v", history, e)
 	}
 
-	// Once active, a release is locked: links may change, nothing else, and it cannot go.
+	// Once active, a release is locked: it cannot go.
 	r, e := f.store.DesktopRelease(f.ctx, "0.9.0")
-	if e != nil || !r.EverActive || r.Active {
+	if e != nil || !r.EverActive || r.Active || r.Packages["windows-x86_64"].Key != "desktop/0.9.0/windows-x86_64/Ora_0.9.0_setup.exe" {
 		t.Fatalf("0.9.0 = %+v %v", r, e)
-	}
-	link := "https://cdn.example.com/0.9.0.exe"
-	r, e = f.store.PatchDesktopRelease(f.ctx, "0.9.0", desktoprelease.Patch{Packages: map[string]desktoprelease.PackagePatch{"windows-x86_64": {URL: &link}}}, f.now)
-	if e != nil || r.Packages["windows-x86_64"].URL != link {
-		t.Fatalf("link change = %+v %v", r, e)
-	}
-	if _, e := f.store.PatchDesktopRelease(f.ctx, "0.9.0", desktoprelease.Patch{ReleaseNotes: json.RawMessage(`{"schema":1}`)}, f.now); !errors.Is(e, desktoprelease.ErrReleaseLocked) {
-		t.Fatalf("notes on locked = %v", e)
 	}
 	if e := f.store.DeleteDesktopRelease(f.ctx, "0.9.0"); !errors.Is(e, desktoprelease.ErrReleaseLocked) {
 		t.Fatalf("delete locked = %v", e)
@@ -220,6 +212,48 @@ func TestDesktopTicketsHonorTheQuota(t *testing.T) {
 	f.now = f.now.Add(31 * 24 * time.Hour)
 	if d = f.distribution(t); len(d.Recent) != 0 {
 		t.Fatalf("retained %d old tickets", len(d.Recent))
+	}
+}
+
+func TestDesktopDownloadNeedsALiveTicket(t *testing.T) {
+	f := newDesktopFixture(t)
+	f.register(t, "0.9.1", "windows-x86_64", "linux-x86_64")
+	download := func(install, version, target string) error {
+		_, e := f.store.DesktopDownloadPackage(f.ctx, install, version, target, f.now)
+		return e
+	}
+	if e := download("a", "0.9.1", "windows-x86_64"); !errors.Is(e, store.ErrDesktopVersionNotActive) {
+		t.Fatalf("nothing active = %v", e)
+	}
+	f.activate(t, "0.9.1")
+	if e := download("a", "0.9.1", "windows-x86_64"); !errors.Is(e, store.ErrDesktopTicketRequired) {
+		t.Fatalf("no ticket = %v", e)
+	}
+	g := f.grant(t, "a", "0.9.1")
+	p, e := f.store.DesktopDownloadPackage(f.ctx, "a", "0.9.1", "windows-x86_64", f.now)
+	if e != nil || p.Key != "desktop/0.9.1/windows-x86_64/Ora_0.9.1_setup.exe" {
+		t.Fatalf("with ticket = %+v %v", p, e)
+	}
+	for name, err := range map[string]error{
+		"another install":  download("b", "0.9.1", "windows-x86_64"),
+		"another platform": download("a", "0.9.1", "linux-x86_64"),
+	} {
+		if !errors.Is(err, store.ErrDesktopTicketRequired) {
+			t.Errorf("%s = %v", name, err)
+		}
+	}
+	if e := download("a", "0.9.0", "windows-x86_64"); !errors.Is(e, store.ErrDesktopVersionNotActive) {
+		t.Fatalf("other version = %v", e)
+	}
+	if e := download("a", "0.9.1", "macos-aarch64"); !errors.Is(e, store.ErrDesktopVersionNotActive) {
+		t.Fatalf("no package = %v", e)
+	}
+	if _, e := f.store.DesktopDownloadPackage(f.ctx, "a", "0.9.1", "windows-x86_64", *g.ExpiresAt); !errors.Is(e, store.ErrDesktopTicketRequired) {
+		t.Fatalf("expired ticket = %v", e)
+	}
+	f.report(t, g.Ticket, true, 10)
+	if e := download("a", "0.9.1", "windows-x86_64"); !errors.Is(e, store.ErrDesktopTicketRequired) {
+		t.Fatalf("reported ticket = %v", e)
 	}
 }
 
@@ -320,7 +354,7 @@ func TestDesktopStorageAndTeamSettingsRevisions(t *testing.T) {
 	if _, e := f.store.DesktopStorage(f.ctx); !errors.Is(e, store.ErrNotFound) {
 		t.Fatalf("no storage = %v", e)
 	}
-	rec := store.DesktopStorageRecord{Storage: desktoprelease.Storage{Endpoint: "https://s3.example.com", Bucket: "ora", Region: "us-east-1", PathStyle: true, AccessKey: "AKID"}, Sealed: []byte("sealed")}
+	rec := store.DesktopStorageRecord{Storage: desktoprelease.Storage{Endpoint: "https://s3.example.com", Bucket: "ora", Prefix: "desktop", AccessKey: "AKID"}, Sealed: []byte("sealed")}
 	saved, e := f.store.SaveDesktopStorage(f.ctx, rec, 0, f.actor, f.now)
 	if e != nil || saved.Revision != 1 || saved.UpdatedBy != "发布员" || string(saved.Sealed) != "sealed" || saved.Storage.SecretKey != "" {
 		t.Fatalf("saved = %+v %v", saved, e)

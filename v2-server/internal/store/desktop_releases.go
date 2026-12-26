@@ -22,7 +22,9 @@ var (
 	ErrDesktopReleaseExists    = errors.New("desktop release exists")
 	ErrDesktopActiveChanged    = errors.New("desktop active release changed")
 	ErrDesktopVersionNotActive = errors.New("desktop version not active")
-	ErrDesktopSettingsChanged  = errors.New("desktop settings changed")
+	// ErrDesktopTicketRequired reports a download by an install without a live ticket for it.
+	ErrDesktopTicketRequired  = errors.New("desktop download ticket required")
+	ErrDesktopSettingsChanged = errors.New("desktop settings changed")
 )
 
 const (
@@ -168,40 +170,6 @@ func (s *Store) CreateDesktopRelease(ctx context.Context, r desktoprelease.Relea
 		return DesktopRelease{}, fmt.Errorf("create desktop release: %w", e)
 	}
 	return s.DesktopRelease(ctx, r.Version)
-}
-
-// PatchDesktopRelease changes links, notes or platforms of a release (see desktoprelease.Patch).
-// It locks the quota row first, as activation does, so a release cannot become active between
-// the lock check and the write.
-func (s *Store) PatchDesktopRelease(ctx context.Context, version string, p desktoprelease.Patch, now time.Time) (DesktopRelease, error) {
-	tx, e := s.pool.Begin(ctx)
-	if e != nil {
-		return DesktopRelease{}, e
-	}
-	defer tx.Rollback(ctx)
-	if _, e := lockDistribution(ctx, tx); e != nil {
-		return DesktopRelease{}, e
-	}
-	r, e := desktopRelease(ctx, tx, version, true)
-	if e != nil {
-		return DesktopRelease{}, e
-	}
-	packages, notes, e := p.Apply(r.Packages, r.ReleaseNotes, r.EverActive)
-	if e != nil {
-		return DesktopRelease{}, e
-	}
-	raw, e := json.Marshal(packages)
-	if e != nil {
-		return DesktopRelease{}, e
-	}
-	if _, e := tx.Exec(ctx, `UPDATE v2_desktop_releases SET packages = $2::jsonb, release_notes = $3::jsonb, updated_at = $4 WHERE version = $1`,
-		version, string(raw), string(notes), now); e != nil {
-		return DesktopRelease{}, fmt.Errorf("patch desktop release: %w", e)
-	}
-	if e := tx.Commit(ctx); e != nil {
-		return DesktopRelease{}, e
-	}
-	return s.DesktopRelease(ctx, version)
 }
 
 // DeleteDesktopRelease removes a release that has never been active; one that has is
@@ -550,6 +518,35 @@ type DesktopTicketGrant struct {
 	Ticket     string     `json:"ticket,omitempty"`
 	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
 	RetryAfter int        `json:"retryAfter,omitempty"`
+}
+
+// DesktopDownloadPackage returns the package a download may fetch: the active release's package
+// for target, when install holds a ticket for that version and target that is neither reported
+// nor expired. A version other than the active release, or a target it has no package for, is
+// ErrDesktopVersionNotActive; no such ticket is ErrDesktopTicketRequired.
+func (s *Store) DesktopDownloadPackage(ctx context.Context, install, version, target string, now time.Time) (desktoprelease.Package, error) {
+	active, e := s.ActiveDesktopRelease(ctx)
+	if errors.Is(e, ErrNotFound) {
+		return desktoprelease.Package{}, ErrDesktopVersionNotActive
+	}
+	if e != nil {
+		return desktoprelease.Package{}, e
+	}
+	p, ok := active.Packages[target]
+	if active.Version != version || !ok {
+		return desktoprelease.Package{}, ErrDesktopVersionNotActive
+	}
+	var held bool
+	if e := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM v2_desktop_tickets
+			WHERE install = $1 AND version = $2 AND target = $3 AND result IS NULL AND expires_at > $4)`,
+		install, version, target, now).Scan(&held); e != nil {
+		return desktoprelease.Package{}, fmt.Errorf("read desktop ticket: %w", e)
+	}
+	if !held {
+		return desktoprelease.Package{}, ErrDesktopTicketRequired
+	}
+	return p, nil
 }
 
 // GrantDesktopTicket issues a download ticket while fewer than the quota are downloading, and
@@ -1033,9 +1030,9 @@ func (s *Store) DesktopStorage(ctx context.Context) (DesktopStorageRecord, error
 	var r DesktopStorageRecord
 	st := &r.Storage
 	e := s.pool.QueryRow(ctx, `
-		SELECT endpoint, bucket, region, prefix, path_style, public_base, access_key, sealed_keys, revision, updated_by, updated_at
+		SELECT endpoint, bucket, prefix, access_key, sealed_keys, revision, updated_by, updated_at
 		FROM v2_desktop_release_storage`).
-		Scan(&st.Endpoint, &st.Bucket, &st.Region, &st.Prefix, &st.PathStyle, &st.PublicBase, &st.AccessKey, &r.Sealed, &r.Revision, &r.UpdatedBy, &r.UpdatedAt)
+		Scan(&st.Endpoint, &st.Bucket, &st.Prefix, &st.AccessKey, &r.Sealed, &r.Revision, &r.UpdatedBy, &r.UpdatedAt)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return DesktopStorageRecord{}, ErrNotFound
 	}
@@ -1054,15 +1051,15 @@ func (s *Store) SaveDesktopStorage(ctx context.Context, r DesktopStorageRecord, 
 	var e error
 	if expected == 0 {
 		tag, e = s.pool.Exec(ctx, `
-			INSERT INTO v2_desktop_release_storage (endpoint, bucket, region, prefix, path_style, public_base, access_key, sealed_keys, revision, updated_by_id, updated_by, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11) ON CONFLICT (singleton) DO NOTHING`,
-			st.Endpoint, st.Bucket, st.Region, st.Prefix, st.PathStyle, st.PublicBase, st.AccessKey, r.Sealed, actor.ID, actor.DisplayName, now)
+			INSERT INTO v2_desktop_release_storage (endpoint, bucket, prefix, access_key, sealed_keys, revision, updated_by_id, updated_by, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8) ON CONFLICT (singleton) DO NOTHING`,
+			st.Endpoint, st.Bucket, st.Prefix, st.AccessKey, r.Sealed, actor.ID, actor.DisplayName, now)
 	} else {
 		tag, e = s.pool.Exec(ctx, `
-			UPDATE v2_desktop_release_storage SET endpoint = $1, bucket = $2, region = $3, prefix = $4, path_style = $5, public_base = $6,
-				access_key = $7, sealed_keys = $8, revision = revision + 1, updated_by_id = $9, updated_by = $10, updated_at = $11
-			WHERE revision = $12`,
-			st.Endpoint, st.Bucket, st.Region, st.Prefix, st.PathStyle, st.PublicBase, st.AccessKey, r.Sealed, actor.ID, actor.DisplayName, now, expected)
+			UPDATE v2_desktop_release_storage SET endpoint = $1, bucket = $2, prefix = $3,
+				access_key = $4, sealed_keys = $5, revision = revision + 1, updated_by_id = $6, updated_by = $7, updated_at = $8
+			WHERE revision = $9`,
+			st.Endpoint, st.Bucket, st.Prefix, st.AccessKey, r.Sealed, actor.ID, actor.DisplayName, now, expected)
 	}
 	if e != nil {
 		return DesktopStorageRecord{}, fmt.Errorf("save desktop storage: %w", e)

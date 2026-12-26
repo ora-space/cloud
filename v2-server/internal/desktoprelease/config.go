@@ -31,8 +31,7 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // endpoint is a partial configuration.
 var storageVariables = []string{
 	"V2_DESKTOP_RELEASE_S3_ENDPOINT", "V2_DESKTOP_RELEASE_S3_BUCKET", "V2_DESKTOP_RELEASE_S3_ACCESS_KEY",
-	"V2_DESKTOP_RELEASE_S3_SECRET_KEY", "V2_DESKTOP_RELEASE_S3_REGION", "V2_DESKTOP_RELEASE_S3_PREFIX",
-	"V2_DESKTOP_RELEASE_S3_PATH_STYLE", "V2_DESKTOP_RELEASE_S3_PUBLIC_BASE",
+	"V2_DESKTOP_RELEASE_S3_SECRET_KEY", "V2_DESKTOP_RELEASE_S3_PREFIX",
 }
 
 // ConfigFromEnv reads and validates the configuration. A storage configuration missing a required
@@ -65,23 +64,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("%s is required when V2_DESKTOP_RELEASE_S3_ENDPOINT is set", name)
 		}
 	}
-	pathStyle := true
-	switch getenv("V2_DESKTOP_RELEASE_S3_PATH_STYLE") {
-	case "", "true":
-	case "false":
-		pathStyle = false
-	default:
-		return Config{}, errors.New("V2_DESKTOP_RELEASE_S3_PATH_STYLE must be true or false")
-	}
 	prefix := getenv("V2_DESKTOP_RELEASE_S3_PREFIX")
 	if prefix == "" {
 		prefix = "desktop"
 	}
 	s := &Storage{
 		Endpoint: getenv("V2_DESKTOP_RELEASE_S3_ENDPOINT"), Bucket: getenv("V2_DESKTOP_RELEASE_S3_BUCKET"),
-		Region: getenv("V2_DESKTOP_RELEASE_S3_REGION"), Prefix: prefix, PathStyle: pathStyle,
-		PublicBase: getenv("V2_DESKTOP_RELEASE_S3_PUBLIC_BASE"),
-		AccessKey:  getenv("V2_DESKTOP_RELEASE_S3_ACCESS_KEY"), SecretKey: getenv("V2_DESKTOP_RELEASE_S3_SECRET_KEY"),
+		Prefix:    prefix,
+		AccessKey: getenv("V2_DESKTOP_RELEASE_S3_ACCESS_KEY"), SecretKey: getenv("V2_DESKTOP_RELEASE_S3_SECRET_KEY"),
 	}
 	if e := s.Normalize(); e != nil {
 		var se *StorageError
@@ -95,8 +85,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 func storageVariable(field string) string {
 	return map[string]string{
 		"endpoint": "V2_DESKTOP_RELEASE_S3_ENDPOINT", "bucket": "V2_DESKTOP_RELEASE_S3_BUCKET",
-		"region": "V2_DESKTOP_RELEASE_S3_REGION", "prefix": "V2_DESKTOP_RELEASE_S3_PREFIX",
-		"publicBase": "V2_DESKTOP_RELEASE_S3_PUBLIC_BASE", "accessKey": "V2_DESKTOP_RELEASE_S3_ACCESS_KEY",
+		"prefix": "V2_DESKTOP_RELEASE_S3_PREFIX", "accessKey": "V2_DESKTOP_RELEASE_S3_ACCESS_KEY",
 		"secretKey": "V2_DESKTOP_RELEASE_S3_SECRET_KEY",
 	}[field]
 }

@@ -3,8 +3,12 @@ package desktoprelease
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,28 +18,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 )
 
-// UploadExpiry is how long a presigned link stays valid.
-const UploadExpiry = 15 * time.Minute
+// LinkExpiry is how long a presigned link stays valid.
+const LinkExpiry = 15 * time.Minute
 
-// Storage is the S3 bucket installers are uploaded to and downloaded from. The secret key never
-// leaves the server: the admin tool gets presigned links instead.
+// Storage is the private S3-compatible bucket installers are uploaded to and downloaded from.
+// Objects are addressed path style (<endpoint>/<bucket>/<key>) and every request is signed with
+// AWS Signature Version 2, the scheme the storage gateway accepts. Nothing in the bucket is
+// public: the admin tool and desktops get short-lived presigned links for PUT and GET, and the
+// secret key never leaves the server. The gateway refuses presigned DELETE and listing, so the
+// server performs those itself with the Authorization header form.
 type Storage struct {
-	Endpoint string
-	Bucket   string
-	Region   string
-	Prefix   string
-	// PathStyle puts the bucket in the path (https://host/bucket/key) instead of the host name.
-	PathStyle bool
-	// PublicBase is the download address prefix when desktops reach the objects elsewhere than
-	// Endpoint (a CDN or another host name); empty means Endpoint.
-	PublicBase string
-	AccessKey  string
-	SecretKey  string
+	// Endpoint is the gateway's origin, scheme and host only: the signature covers /<bucket>/<key>,
+	// so a path in front of the bucket would not verify.
+	Endpoint  string
+	Bucket    string
+	Prefix    string
+	AccessKey string
+	SecretKey string
 }
 
 // StorageError names the first malformed storage field.
@@ -45,33 +46,23 @@ func (e *StorageError) Error() string { return "invalid storage " + e.Field }
 
 var (
 	bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	regionPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,63}$`)
 	prefixPattern = regexp.MustCompile(`^[\w.-]+(/[\w.-]+)*$`)
 )
 
-// Normalize trims s, applies defaults (region us-east-1) and checks every field, returning a
-// *StorageError naming the first malformed one.
+// Normalize trims s and checks every field, returning a *StorageError naming the first malformed
+// one.
 func (s *Storage) Normalize() error {
 	s.Endpoint = strings.TrimRight(strings.TrimSpace(s.Endpoint), "/")
 	s.Bucket = strings.TrimSpace(s.Bucket)
-	s.Region = strings.TrimSpace(s.Region)
-	if s.Region == "" {
-		s.Region = "us-east-1"
-	}
 	s.Prefix = strings.Trim(strings.TrimSpace(s.Prefix), "/")
-	s.PublicBase = strings.TrimRight(strings.TrimSpace(s.PublicBase), "/")
 	s.AccessKey = strings.TrimSpace(s.AccessKey)
 	switch {
-	case !baseURL(s.Endpoint):
+	case !originURL(s.Endpoint):
 		return &StorageError{"endpoint"}
 	case !bucketPattern.MatchString(s.Bucket):
 		return &StorageError{"bucket"}
-	case !regionPattern.MatchString(s.Region):
-		return &StorageError{"region"}
 	case s.Prefix != "" && (len(s.Prefix) > 200 || !prefixPattern.MatchString(s.Prefix)):
 		return &StorageError{"prefix"}
-	case s.PublicBase != "" && !baseURL(s.PublicBase):
-		return &StorageError{"publicBase"}
 	case s.AccessKey == "" || len(s.AccessKey) > 256:
 		return &StorageError{"accessKey"}
 	case s.SecretKey == "" || len(s.SecretKey) > 256:
@@ -80,11 +71,11 @@ func (s *Storage) Normalize() error {
 	return nil
 }
 
-// baseURL accepts an http(s) address without credentials, query or fragment.
-func baseURL(raw string) bool {
+// originURL accepts an http(s) origin: no credentials, path, query or fragment.
+func originURL(raw string) bool {
 	u, e := url.Parse(raw)
 	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil &&
-		u.RawQuery == "" && u.Fragment == "" && !strings.HasSuffix(raw, "?")
+		u.Path == "" && u.RawQuery == "" && u.Fragment == "" && !strings.ContainsAny(raw, "?#")
 }
 
 // AccessKeyHint shows the last four characters of the access key, so a reader can tell which key
@@ -97,8 +88,8 @@ func (s Storage) AccessKeyHint() string {
 	return "…" + k
 }
 
-// escapeKey percent-encodes an object key the way SigV4 canonicalizes a path: every byte but the
-// unreserved characters and the slash.
+// escapeKey percent-encodes an object key for the request path: every byte but the unreserved
+// characters and the slash. The same encoded path is what the signature covers.
 func escapeKey(key string) string {
 	var b strings.Builder
 	for i := 0; i < len(key); i++ {
@@ -112,59 +103,181 @@ func escapeKey(key string) string {
 	return b.String()
 }
 
-// ObjectURL is the S3 address of key.
-func (s Storage) ObjectURL(key string) string {
-	u, _ := url.Parse(s.Endpoint)
-	if !s.PathStyle {
-		u.Host = s.Bucket + "." + u.Host
+// resource is the Signature Version 2 CanonicalizedResource of key: /<bucket>/<key>, plus the
+// subresource (such as versionId=…) when the request names one.
+func (s Storage) resource(key, subresource string) string {
+	r := "/" + s.Bucket + "/" + escapeKey(key)
+	if subresource != "" {
+		r += "?" + subresource
 	}
-	base := strings.TrimRight(u.EscapedPath(), "/")
-	if s.PathStyle {
-		base += "/" + s.Bucket
-	}
-	return u.Scheme + "://" + u.Host + base + "/" + escapeKey(key)
+	return r
 }
 
-// PublicURL is the address desktops download key from.
-func (s Storage) PublicURL(key string) string {
-	if s.PublicBase != "" {
-		return s.PublicBase + "/" + escapeKey(key)
-	}
-	return s.ObjectURL(key)
+// sign is base64(HMAC-SHA1(secret key, stringToSign)).
+func (s Storage) sign(stringToSign string) string {
+	mac := hmac.New(sha1.New, []byte(s.SecretKey))
+	mac.Write([]byte(stringToSign))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// Presigned is one S3 request signed into its query string: whoever holds the URL can perform
-// this one method on this one object until it expires, without the keys.
+// Presigned is one storage request signed into its query string: whoever holds the URL can
+// perform this one method on this one object until it expires, without the keys.
 type Presigned struct {
-	Method    string
-	URL       string
+	Method string
+	URL    string
+	// Headers are the request headers the signature covers; the caller must send exactly these.
+	// Links sign an empty Content-Type, so none are needed today.
+	Headers   map[string]string
 	ExpiresAt time.Time
 }
 
-// Presign signs method on key with SigV4 query parameters. Only the host header is signed and the
-// payload is UNSIGNED-PAYLOAD; the admin tool checks the uploaded bytes by downloading them
-// without keys afterwards.
-func (s Storage) Presign(ctx context.Context, method, key string, expires time.Duration, now time.Time) (Presigned, error) {
-	req, e := http.NewRequestWithContext(ctx, method, s.ObjectURL(key), nil)
-	if e != nil {
-		return Presigned{}, e
-	}
-	q := req.URL.Query()
-	q.Set("X-Amz-Expires", strconv.Itoa(int(expires/time.Second)))
-	req.URL.RawQuery = q.Encode()
-	signed, _, e := v4.NewSigner().PresignHTTP(ctx, aws.Credentials{AccessKeyID: s.AccessKey, SecretAccessKey: s.SecretKey},
-		req, "UNSIGNED-PAYLOAD", "s3", s.Region, now.UTC(), func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
-	if e != nil {
-		return Presigned{}, e
-	}
-	return Presigned{Method: method, URL: signed, ExpiresAt: now.UTC().Add(expires).Truncate(time.Second)}, nil
+// Presign signs a GET or PUT of key in the Signature Version 2 query form:
+// ?AWSAccessKeyId=…&Expires=<unix seconds>&Signature=…, where the string to sign is
+// VERB\n\n\n<Expires>\n/<bucket>/<key>. Content-MD5 and Content-Type are signed empty: the
+// gateway verifies uploads only that way, whatever Content-Type the request carries.
+func (s Storage) Presign(method, key string, expires time.Duration, now time.Time) Presigned {
+	at := now.UTC().Add(expires).Truncate(time.Second)
+	unix := strconv.FormatInt(at.Unix(), 10)
+	signature := s.sign(method + "\n\n\n" + unix + "\n" + s.resource(key, ""))
+	query := "AWSAccessKeyId=" + url.QueryEscape(s.AccessKey) + "&Expires=" + unix + "&Signature=" + url.QueryEscape(signature)
+	return Presigned{Method: method, URL: s.Endpoint + "/" + s.Bucket + "/" + escapeKey(key) + "?" + query, Headers: map[string]string{}, ExpiresAt: at}
 }
 
-// ProbeKey is a fresh key for a connection test object under the prefix.
+// request builds a request signed in the Signature Version 2 Authorization header form:
+// Authorization: AWS <access key>:<signature> over VERB\n\n\n<Date>\n<CanonicalizedResource>.
+// path is the escaped path after the bucket ("" for the bucket itself); subresource is signed
+// and sent first in the query, other is sent but not signed.
+func (s Storage) request(ctx context.Context, method, path, subresource string, other url.Values, now time.Time) (*http.Request, error) {
+	resource := "/" + s.Bucket + "/" + path
+	query := subresource
+	if subresource != "" {
+		resource += "?" + subresource
+	}
+	if len(other) > 0 {
+		if query != "" {
+			query += "&"
+		}
+		query += other.Encode()
+	}
+	target := s.Endpoint + "/" + s.Bucket + "/" + path
+	if query != "" {
+		target += "?" + query
+	}
+	req, e := http.NewRequestWithContext(ctx, method, target, nil)
+	if e != nil {
+		return nil, e
+	}
+	date := now.UTC().Format(http.TimeFormat)
+	req.Header.Set("Date", date)
+	req.Header.Set("Authorization", "AWS "+s.AccessKey+":"+s.sign(method+"\n\n\n"+date+"\n"+resource))
+	return req, nil
+}
+
+// RequestError is a failed storage request the server made itself; it never carries a key or signature.
+type RequestError struct {
+	Step string
+	// Code is the S3 error code or status, or the transport error when Unreachable.
+	Code        string
+	Unreachable bool
+}
+
+func (e *RequestError) Error() string { return e.Step + " failed (" + e.Code + ")" }
+
+func (s Storage) send(client *http.Client, req *http.Request, step string) (*http.Response, error) {
+	res, e := client.Do(req)
+	if e != nil {
+		// url.Error repeats the request URL; keep only the cause.
+		var ue *url.Error
+		if errors.As(e, &ue) {
+			e = ue.Err
+		}
+		return nil, &RequestError{Step: step, Code: e.Error(), Unreachable: true}
+	}
+	if res.StatusCode/100 != 2 {
+		defer res.Body.Close()
+		return nil, &RequestError{Step: step, Code: s3Code(res)}
+	}
+	return res, nil
+}
+
+// listVersions is the part of a ListVersionsResult the server reads.
+type listVersions struct {
+	IsTruncated         bool
+	NextKeyMarker       string
+	NextVersionIdMarker string
+	Versions            []objectVersion `xml:"Version"`
+	DeleteMarkers       []objectVersion `xml:"DeleteMarker"`
+}
+
+type objectVersion struct {
+	Key       string
+	VersionId string
+}
+
+// maxVersionPages bounds the listing of one key's versions.
+const maxVersionPages = 20
+
+// DeleteAllVersions removes key for good from the versioned bucket: it lists the key's versions
+// and delete markers and deletes each by version id, so neither old data nor delete markers stay
+// behind. A plain DELETE would only add a delete marker.
+func (s Storage) DeleteAllVersions(ctx context.Context, client *http.Client, key string, now time.Time) error {
+	var found []objectVersion
+	marker := url.Values{}
+	for page := 0; ; page++ {
+		if page == maxVersionPages {
+			return &RequestError{Step: "list versions", Code: "too many versions"}
+		}
+		q := url.Values{"prefix": {key}}
+		for k, v := range marker {
+			q[k] = v
+		}
+		req, e := s.request(ctx, http.MethodGet, "", "versions", q, now)
+		if e != nil {
+			return e
+		}
+		res, e := s.send(client, req, "list versions")
+		if e != nil {
+			return e
+		}
+		var list listVersions
+		e = xml.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&list)
+		res.Body.Close()
+		if e != nil {
+			return &RequestError{Step: "list versions", Code: "unreadable response"}
+		}
+		for _, v := range append(list.Versions, list.DeleteMarkers...) {
+			// prefix also matches longer keys; only this key's versions are deleted.
+			if v.Key == key && v.VersionId != "" {
+				found = append(found, v)
+			}
+		}
+		if !list.IsTruncated {
+			break
+		}
+		marker = url.Values{"key-marker": {list.NextKeyMarker}, "version-id-marker": {list.NextVersionIdMarker}}
+	}
+	for _, v := range found {
+		req, e := s.request(ctx, http.MethodDelete, escapeKey(key), "versionId="+v.VersionId, nil, now)
+		if e != nil {
+			return e
+		}
+		res, e := s.send(client, req, "delete version")
+		if e != nil {
+			return e
+		}
+		res.Body.Close()
+	}
+	return nil
+}
+
+// ProbeDir is where connection test objects go: <prefix>/_probe.
+func (s Storage) ProbeDir() string { return joinKey(s.Prefix, "_probe") }
+
+// ProbeKey is a fresh key for a connection test object: <prefix>/_probe/connection-test-<hex>.txt.
 func (s Storage) ProbeKey() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
-	return joinKey(s.Prefix, "connection-test-"+hex.EncodeToString(b[:])+".txt")
+	return s.ProbeDir() + "/connection-test-" + hex.EncodeToString(b[:]) + ".txt"
 }
 
 // ProbeError says, in words for the admin, why the storage test failed. It never carries a
@@ -173,69 +286,59 @@ type ProbeError struct{ Reason string }
 
 func (e *ProbeError) Error() string { return e.Reason }
 
-// Probe proves the storage works before it is saved: it uploads a small object with a presigned
-// link, reads it back without keys from the public address (what a desktop does), and deletes it.
-// The object is deleted even when reading it back fails.
+// Probe proves the storage works before it is saved: it uploads a small object and reads it back
+// with the presigned links the admin tool and desktops use, compares the bytes, then deletes every
+// version of the object. The object is deleted even when reading it back fails.
 func (s Storage) Probe(ctx context.Context, client *http.Client, now time.Time) error {
 	key := s.ProbeKey()
 	body := "ora server connection test " + now.UTC().Format(time.RFC3339Nano)
-	send := func(step, method, target string, payload string) (*http.Response, error) {
+	reason := func(step string, e error) error {
+		var re *RequestError
+		if errors.As(e, &re) {
+			if re.Unreachable {
+				return &ProbeError{fmt.Sprintf("%s时连不上：%s", step, re.Code)}
+			}
+			return &ProbeError{fmt.Sprintf("%s失败（%s）", step, re.Code)}
+		}
+		return &ProbeError{step + "失败"}
+	}
+	presigned := func(step, method, payload string) (*http.Response, error) {
+		p := s.Presign(method, key, LinkExpiry, now)
 		var reader io.Reader
 		if payload != "" {
 			reader = strings.NewReader(payload)
 		}
-		req, e := http.NewRequestWithContext(ctx, method, target, reader)
+		req, e := http.NewRequestWithContext(ctx, method, p.URL, reader)
 		if e != nil {
-			return nil, &ProbeError{fmt.Sprintf("%s时地址不对", step)}
+			return nil, &ProbeError{step + "时地址不对"}
 		}
-		if payload != "" {
-			req.Header.Set("Content-Type", "text/plain; charset=utf-8")
-		}
-		res, e := client.Do(req)
+		res, e := s.send(client, req, step)
 		if e != nil {
-			// url.Error repeats the presigned URL; keep only the cause.
-			var ue *url.Error
-			if errors.As(e, &ue) {
-				e = ue.Err
-			}
-			return nil, &ProbeError{fmt.Sprintf("%s时连不上：%v", step, e)}
+			return nil, reason(step, e)
 		}
 		return res, nil
 	}
-	signedDo := func(step, method, payload string) error {
-		p, e := s.Presign(ctx, method, key, UploadExpiry, now)
-		if e != nil {
-			return &ProbeError{step + "时签名失败"}
-		}
-		res, e := send(step, method, p.URL, payload)
-		if e != nil {
-			return e
-		}
-		defer res.Body.Close()
-		if res.StatusCode/100 != 2 {
-			return &ProbeError{fmt.Sprintf("%s失败（%s）", step, s3Code(res))}
-		}
-		return nil
-	}
-	if e := signedDo("上传测试文件", http.MethodPut, body); e != nil {
+	res, e := presigned("上传测试文件", http.MethodPut, body)
+	if e != nil {
 		return e
 	}
+	res.Body.Close()
 	readErr := func() error {
-		res, e := send("不带密钥读回", http.MethodGet, s.PublicURL(key), "")
+		res, e := presigned("读回测试文件", http.MethodGet, "")
 		if e != nil {
 			return e
 		}
 		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			return &ProbeError{fmt.Sprintf("不带密钥读回失败（%s），请检查桶是否允许公开读取和下载地址前缀", s3Code(res))}
-		}
 		got, e := io.ReadAll(io.LimitReader(res.Body, 4096))
 		if e != nil || !bytes.Equal(got, []byte(body)) {
-			return &ProbeError{"读回的内容不一样，请检查下载地址前缀"}
+			return &ProbeError{"读回的内容和上传的不一样"}
 		}
 		return nil
 	}()
-	deleteErr := signedDo("删除测试文件", http.MethodDelete, "")
+	var deleteErr error
+	if e := s.DeleteAllVersions(ctx, client, key, now); e != nil {
+		deleteErr = reason("删除测试文件", e)
+	}
 	if readErr != nil {
 		return readErr
 	}

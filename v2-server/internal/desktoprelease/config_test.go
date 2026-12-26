@@ -28,7 +28,7 @@ func TestConfigFromEnv(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if s := c.Storage; s == nil || s.Region != "us-east-1" || s.Prefix != "desktop" || !s.PathStyle || s.PublicBase != "" {
+	if s := c.Storage; s == nil || s.Prefix != "desktop" || s.Endpoint != "https://s3.example.com" {
 		t.Fatalf("defaults = %+v", c.Storage)
 	}
 	if len(c.Maintainers) != 2 || !c.IsMaintainer("22222222-2222-4222-8222-222222222222") || c.IsMaintainer("33333333-3333-4333-8333-333333333333") {
@@ -36,12 +36,12 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 
 	for name, change := range map[string]map[string]string{
-		"missing bucket":      {"V2_DESKTOP_RELEASE_S3_BUCKET": ""},
-		"missing secret":      {"V2_DESKTOP_RELEASE_S3_SECRET_KEY": ""},
-		"no endpoint":         {"V2_DESKTOP_RELEASE_S3_ENDPOINT": ""},
-		"bad path style":      {"V2_DESKTOP_RELEASE_S3_PATH_STYLE": "yes"},
-		"bad endpoint":        {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "s3.example.com"},
-		"maintainer not uuid": {"V2_DESKTOP_RELEASE_MAINTAINERS": "zhang"},
+		"missing bucket":       {"V2_DESKTOP_RELEASE_S3_BUCKET": ""},
+		"missing secret":       {"V2_DESKTOP_RELEASE_S3_SECRET_KEY": ""},
+		"no endpoint":          {"V2_DESKTOP_RELEASE_S3_ENDPOINT": ""},
+		"endpoint with a path": {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "https://s3.example.com/base"},
+		"bad endpoint":         {"V2_DESKTOP_RELEASE_S3_ENDPOINT": "s3.example.com"},
+		"maintainer not uuid":  {"V2_DESKTOP_RELEASE_MAINTAINERS": "zhang"},
 	} {
 		values := map[string]string{}
 		for k, v := range full {

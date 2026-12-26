@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -39,41 +38,57 @@ func ValidInstall(id string) bool { return installPattern.MatchString(id) }
 // ValidSHA256 reports whether s is a lowercase hex SHA-256 digest.
 func ValidSHA256(s string) bool { return sha256Pattern.MatchString(s) }
 
-// Package is one platform's installer of a release.
+// Package is one platform's installer of a release. Key is where the installer lives in the
+// private bucket; desktops download it through the server, which signs a short-lived link.
 type Package struct {
-	URL string `json:"url"`
+	Key string `json:"key"`
 	// Signature is the content of the updater's .sig file; desktops refuse to install without it.
 	Signature string `json:"signature"`
 	SHA256    string `json:"sha256"`
 	Size      int64  `json:"size"`
 }
 
-// ErrInvalidRelease reports a release whose version, link or signature is malformed.
+// ErrInvalidRelease reports a release whose version, key or signature is malformed.
 var ErrInvalidRelease = errors.New("invalid release")
 
 const (
 	maxSignature    = 4096
-	maxURL          = 2048
+	maxKey          = 512
 	maxReleaseNotes = 128 << 10
 	maxPackages     = 16
 )
 
-// Validate checks one package's format. The server never downloads the installer or verifies the
-// signature; the admin tool does both before registering, and the desktop again before installing.
-func (p Package) Validate() error {
-	if !validDownloadURL(p.URL) || p.Signature == "" || len(p.Signature) > maxSignature ||
+// Validate checks one package's format for version under the storage prefix. The server never
+// downloads the installer or verifies the signature; the admin tool does both before registering,
+// and the desktop again before installing.
+func (p Package) Validate(prefix, version string) error {
+	if !ValidPackageKey(prefix, version, p.Key) || p.Signature == "" || len(p.Signature) > maxSignature ||
 		strings.TrimSpace(p.Signature) != p.Signature || !ValidSHA256(p.SHA256) || p.Size <= 0 {
 		return ErrInvalidRelease
 	}
 	return nil
 }
 
-func validDownloadURL(raw string) bool {
-	if len(raw) > maxURL {
+// keyPattern is an object key of plain path segments; no empty, "." or ".." segment.
+var keyPattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)
+
+// ValidKey reports whether key is a plain object key under prefix.
+func ValidKey(prefix, key string) bool {
+	if len(key) > maxKey || !keyPattern.MatchString(key) || strings.Contains(key, "..") {
 		return false
 	}
-	u, e := url.Parse(raw)
-	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.Fragment == ""
+	return prefix == "" || strings.HasPrefix(key, prefix+"/")
+}
+
+// ValidPackageKey reports whether key is an installer of version under prefix:
+// <prefix>/<version>/…/<installer file>.
+func ValidPackageKey(prefix, version, key string) bool {
+	dir := joinKey(prefix, version) + "/"
+	if !ValidKey(prefix, key) || !strings.HasPrefix(key, dir) {
+		return false
+	}
+	rest := key[len(dir):]
+	return ValidInstaller(rest[strings.LastIndexByte(rest, '/')+1:], version)
 }
 
 // Release is what an admin registers: a version and its packages.
@@ -88,9 +103,9 @@ type Release struct {
 // emptyNotes is the release notes document of a release registered without notes.
 var emptyNotes = json.RawMessage(`{"schema":1,"versions":[]}`)
 
-// Normalize validates r and fills absent release notes, returning ErrInvalidRelease when a field
-// is malformed.
-func (r *Release) Normalize() error {
+// Normalize validates r against the storage prefix its packages must be under and fills absent
+// release notes, returning ErrInvalidRelease when a field is malformed.
+func (r *Release) Normalize(prefix string) error {
 	if !ValidVersion(r.Version) || (r.Commit != "" && !commitPattern.MatchString(r.Commit)) {
 		return ErrInvalidRelease
 	}
@@ -103,7 +118,7 @@ func (r *Release) Normalize() error {
 		return ErrInvalidRelease
 	}
 	for target, p := range r.Packages {
-		if !ValidTarget(target) || p.Validate() != nil {
+		if !ValidTarget(target) || p.Validate(prefix, r.Version) != nil {
 			return ErrInvalidRelease
 		}
 	}
@@ -125,76 +140,10 @@ func normalizeNotes(raw json.RawMessage) (json.RawMessage, error) {
 	return raw, nil
 }
 
-// PackagePatch changes one platform of a registered release; absent fields keep their value.
-type PackagePatch struct {
-	URL       *string `json:"url,omitempty"`
-	Signature *string `json:"signature,omitempty"`
-	SHA256    *string `json:"sha256,omitempty"`
-	Size      *int64  `json:"size,omitempty"`
-}
-
-// Patch is a change to a registered release: new links, new notes, or additional platforms.
-type Patch struct {
-	ReleaseNotes json.RawMessage         `json:"releaseNotes,omitempty"`
-	Packages     map[string]PackagePatch `json:"packages,omitempty"`
-}
-
-// ErrReleaseLocked reports a change a release that has ever been active cannot take: only its
-// links may change, so the bytes a desktop installed stay the bytes the release names.
+// ErrReleaseLocked reports a change a release that has ever been active cannot take: it cannot be
+// deleted and its path takes no more uploads, so the bytes a desktop installed stay the bytes the
+// release names.
 var ErrReleaseLocked = errors.New("release locked")
-
-// Apply returns the packages and notes after p. A release that has been active (locked) accepts
-// only new links for its existing platforms; anything else is ErrReleaseLocked. Malformed results
-// are ErrInvalidRelease.
-func (p Patch) Apply(packages map[string]Package, notes json.RawMessage, locked bool) (map[string]Package, json.RawMessage, error) {
-	out := make(map[string]Package, len(packages)+len(p.Packages))
-	for k, v := range packages {
-		out[k] = v
-	}
-	if len(p.ReleaseNotes) > 0 && string(p.ReleaseNotes) != "null" {
-		next, e := normalizeNotes(p.ReleaseNotes)
-		if e != nil {
-			return nil, nil, e
-		}
-		if locked {
-			return nil, nil, ErrReleaseLocked
-		}
-		notes = next
-	}
-	for target, change := range p.Packages {
-		if !ValidTarget(target) {
-			return nil, nil, ErrInvalidRelease
-		}
-		current, exists := out[target]
-		if locked && !exists {
-			return nil, nil, ErrReleaseLocked
-		}
-		next := current
-		if change.URL != nil {
-			next.URL = *change.URL
-		}
-		if change.Signature != nil {
-			next.Signature = *change.Signature
-		}
-		if change.SHA256 != nil {
-			next.SHA256 = *change.SHA256
-		}
-		if change.Size != nil {
-			next.Size = *change.Size
-		}
-		if next.Validate() != nil {
-			return nil, nil, ErrInvalidRelease
-		}
-		if locked && (next.Signature != current.Signature || next.SHA256 != current.SHA256 || next.Size != current.Size) {
-			return nil, nil, ErrReleaseLocked
-		}
-		out[target] = next
-	}
-	if len(out) > maxPackages {
-		return nil, nil, ErrInvalidRelease
-	}
-	return out, notes, nil
-}
 
 // CompareVersions orders two valid versions by semantic-version precedence.
 func CompareVersions(a, b string) int {

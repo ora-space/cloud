@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +28,6 @@ type desktopReleaseStore interface {
 	DesktopReleases(ctx context.Context) ([]store.DesktopRelease, error)
 	ActiveDesktopRelease(ctx context.Context) (store.DesktopRelease, error)
 	CreateDesktopRelease(ctx context.Context, r desktoprelease.Release, actor store.User, now time.Time) (store.DesktopRelease, error)
-	PatchDesktopRelease(ctx context.Context, version string, p desktoprelease.Patch, now time.Time) (store.DesktopRelease, error)
 	DeleteDesktopRelease(ctx context.Context, version string) error
 	DesktopReleaseEverActive(ctx context.Context, version string) (bool, error)
 	ActivateDesktopRelease(ctx context.Context, version, expected *string, actor store.User, now time.Time) error
@@ -35,6 +36,7 @@ type desktopReleaseStore interface {
 	DesktopCheckins(ctx context.Context, since time.Time) ([]desktoprelease.Checkin, time.Time, error)
 	GrantDesktopTicket(ctx context.Context, req store.DesktopTicketRequest, now time.Time, random float64) (store.DesktopTicketGrant, error)
 	ReportDesktopTicket(ctx context.Context, id string, r store.DesktopTicketReport, now time.Time) error
+	DesktopDownloadPackage(ctx context.Context, install, version, target string, now time.Time) (desktoprelease.Package, error)
 	DesktopDistribution(ctx context.Context, now time.Time) (store.DesktopDistribution, error)
 	UpdateDesktopDistributionSettings(ctx context.Context, raw json.RawMessage, revision int64, actor store.User, now time.Time) (store.DesktopDistribution, error)
 	DesktopStorage(ctx context.Context) (store.DesktopStorageRecord, error)
@@ -47,10 +49,10 @@ func (h *handler) desktopReleaseRoutes(rt *router) {
 	rt.public("GET /api/v2/desktop-updates/latest", h.desktopLatest)
 	rt.public("POST /api/v2/desktop-updates/tickets", h.desktopTicket)
 	rt.public("POST /api/v2/desktop-updates/tickets/{ticket}/report", h.desktopTicketReport)
+	rt.public("GET /api/v2/desktop-updates/download", h.desktopDownload)
 	const base = "/api/v2/desktop-releases"
 	rt.session("GET "+base, h.listDesktopReleases)
 	rt.session("POST "+base, h.createDesktopRelease)
-	rt.session("PATCH "+base+"/{version}", h.patchDesktopRelease)
 	rt.session("DELETE "+base+"/{version}", h.deleteDesktopRelease)
 	rt.session("PUT "+base+"/active", h.activateDesktopRelease)
 	rt.session("GET "+base+"/activations", h.desktopActivations)
@@ -60,6 +62,8 @@ func (h *handler) desktopReleaseRoutes(rt *router) {
 	rt.session("PUT "+base+"/storage", h.saveDesktopStorage)
 	rt.session("POST "+base+"/uploads", h.desktopUpload)
 	rt.session("POST "+base+"/uploads/probe", h.desktopUploadProbe)
+	rt.session("DELETE "+base+"/uploads/probe", h.deleteDesktopProbe)
+	rt.session("POST "+base+"/downloads/sign", h.signDesktopDownload)
 	rt.session("GET "+base+"/team-settings", h.desktopTeamSettings)
 	rt.session("PUT "+base+"/team-settings", h.saveDesktopTeamSettings)
 	rt.session("GET "+base+"/stats", h.desktopStats)
@@ -96,7 +100,8 @@ func decodeLenient(w http.ResponseWriter, r *http.Request, v any) bool {
 
 // desktopLatest answers a desktop's update check in the format of the latest.json the GitHub
 // release carries, plus "download": {"ticket": true} telling the desktop to ask for a ticket
-// before downloading. No active release, or none for this platform, is 204: nothing to update,
+// before downloading. The package url points back at this server's download route, which checks
+// the ticket and redirects to a short-lived link into the private bucket. No active release, or none for this platform, is 204: nothing to update,
 // not a failed check. A check carrying install is recorded for the statistics whatever the answer.
 func (h *handler) desktopLatest(w http.ResponseWriter, r *http.Request) {
 	s, ok := h.desktopReleases(w)
@@ -104,7 +109,8 @@ func (h *handler) desktopLatest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if install := q.Get("install"); desktoprelease.ValidInstall(install) {
+	install := q.Get("install")
+	if desktoprelease.ValidInstall(install) {
 		current := q.Get("current")
 		if !desktoprelease.ValidVersion(current) {
 			current = ""
@@ -129,6 +135,9 @@ func (h *handler) desktopLatest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, ok := release.Packages[target]
+	if !desktoprelease.ValidInstall(install) {
+		install = ""
+	}
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -138,7 +147,7 @@ func (h *handler) desktopLatest(w http.ResponseWriter, r *http.Request) {
 		"notes":        "",
 		"pub_date":     release.CreatedAt.UTC().Format(time.RFC3339),
 		"releaseNotes": release.ReleaseNotes,
-		"platforms":    map[string]any{target: map[string]string{"url": p.URL, "signature": p.Signature}},
+		"platforms":    map[string]any{target: map[string]string{"url": h.downloadURL(r, release.Version, q.Get("target"), q.Get("arch"), install), "signature": p.Signature}},
 		"download":     map[string]bool{"ticket": true},
 	})
 }
@@ -213,6 +222,65 @@ func (h *handler) desktopTicketReport(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// publicOrigin is the scheme and host desktops reach this server at: V2_PUBLIC_URL when set (as
+// every deployment behind its HTTPS ingress sets it), else the request's own Host. The server has
+// no notion of trusted proxies, so X-Forwarded-* headers are never consulted.
+func (h *handler) publicOrigin(r *http.Request) string {
+	if u := h.opts.PublicURL; u != nil {
+		return u.Scheme + "://" + u.Host
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func (h *handler) downloadURL(r *http.Request, version, target, arch, install string) string {
+	q := url.Values{"version": {version}, "target": {target}, "arch": {arch}}
+	if install != "" {
+		q.Set("install", install)
+	}
+	return h.publicOrigin(r) + "/api/v2/desktop-updates/download?" + q.Encode()
+}
+
+// desktopDownload lets an install holding a live ticket fetch its package: it redirects to a
+// 15-minute presigned GET of the package in the private bucket. The updater follows the redirect.
+func (h *handler) desktopDownload(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.desktopReleases(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	install, version := q.Get("install"), q.Get("version")
+	target, e := desktoprelease.TargetName(q.Get("target"), q.Get("arch"))
+	if e != nil || !desktoprelease.ValidVersion(version) {
+		fault(w, http.StatusConflict, "version_not_active")
+		return
+	}
+	if !desktoprelease.ValidInstall(install) {
+		fault(w, http.StatusForbidden, "ticket_required")
+		return
+	}
+	p, e := s.DesktopDownloadPackage(r.Context(), install, version, target, h.now())
+	switch {
+	case errors.Is(e, store.ErrDesktopVersionNotActive):
+		fault(w, http.StatusConflict, "version_not_active")
+		return
+	case errors.Is(e, store.ErrDesktopTicketRequired):
+		fault(w, http.StatusForbidden, "ticket_required")
+		return
+	case e != nil:
+		internal(w, "desktop download", e)
+		return
+	}
+	storage, ok := h.usableStorage(w, r, s)
+	if !ok {
+		return
+	}
+	http.Redirect(w, r, storage.Presign(http.MethodGet, p.Key, desktoprelease.LinkExpiry, h.now()).URL, http.StatusFound)
+}
+
 func (h *handler) listDesktopReleases(w http.ResponseWriter, r *http.Request, _ store.User) {
 	s, ok := h.desktopReleases(w)
 	if !ok {
@@ -235,7 +303,13 @@ func (h *handler) createDesktopRelease(w http.ResponseWriter, r *http.Request, u
 	if !decodeStrict(w, r, &in) {
 		return
 	}
-	if in.Normalize() != nil {
+	// Package keys are checked against the storage prefix, so a release can only be registered
+	// once there is storage to download it from.
+	storage, ok := h.usableStorage(w, r, s)
+	if !ok {
+		return
+	}
+	if in.Normalize(storage.Prefix) != nil {
 		fault(w, http.StatusBadRequest, "invalid_release")
 		return
 	}
@@ -258,33 +332,9 @@ func releaseFault(w http.ResponseWriter, op string, e error) {
 		fault(w, http.StatusNotFound, "release_not_found")
 	case errors.Is(e, desktoprelease.ErrReleaseLocked):
 		fault(w, http.StatusConflict, "release_locked")
-	case errors.Is(e, desktoprelease.ErrInvalidRelease):
-		fault(w, http.StatusBadRequest, "invalid_release")
 	default:
 		internal(w, op, e)
 	}
-}
-
-func (h *handler) patchDesktopRelease(w http.ResponseWriter, r *http.Request, u store.User) {
-	s, ok := h.desktopReleases(w)
-	if !ok || !h.maintainer(w, u) {
-		return
-	}
-	version := r.PathValue("version")
-	if !desktoprelease.ValidVersion(version) {
-		fault(w, http.StatusNotFound, "release_not_found")
-		return
-	}
-	var in desktoprelease.Patch
-	if !decodeStrict(w, r, &in) {
-		return
-	}
-	release, e := s.PatchDesktopRelease(r.Context(), version, in, h.now())
-	if e != nil {
-		releaseFault(w, "patch desktop release", e)
-		return
-	}
-	writeJSON(w, http.StatusOK, release)
 }
 
 func (h *handler) deleteDesktopRelease(w http.ResponseWriter, r *http.Request, u store.User) {
@@ -397,10 +447,7 @@ type desktopStorageView struct {
 	Source        *string    `json:"source"`
 	Endpoint      string     `json:"endpoint"`
 	Bucket        string     `json:"bucket"`
-	Region        string     `json:"region"`
 	Prefix        string     `json:"prefix"`
-	PathStyle     bool       `json:"pathStyle"`
-	PublicBase    string     `json:"publicBase"`
 	AccessKeyHint *string    `json:"accessKeyHint,omitempty"`
 	Revision      int64      `json:"revision"`
 	UpdatedBy     *string    `json:"updatedBy,omitempty"`
@@ -436,7 +483,7 @@ func (h *handler) resolveDesktopStorage(ctx context.Context, s desktopReleaseSto
 }
 
 func (h *handler) storageView(rs resolvedStorage) desktopStorageView {
-	v := desktopStorageView{Region: "us-east-1", PathStyle: true, Configured: rs.usable != nil,
+	v := desktopStorageView{Configured: rs.usable != nil,
 		Registrable: h.opts.DesktopReleases.Storage == nil && desktoprelease.RegistrationAvailable()}
 	shown := rs.usable
 	switch {
@@ -448,7 +495,7 @@ func (h *handler) storageView(rs resolvedStorage) desktopStorageView {
 		v.Revision, v.UpdatedBy, v.UpdatedAt = rs.record.Revision, &rs.record.UpdatedBy, &rs.record.UpdatedAt
 	}
 	if shown != nil {
-		v.Endpoint, v.Bucket, v.Region, v.Prefix, v.PathStyle, v.PublicBase = shown.Endpoint, shown.Bucket, shown.Region, shown.Prefix, shown.PathStyle, shown.PublicBase
+		v.Endpoint, v.Bucket, v.Prefix = shown.Endpoint, shown.Bucket, shown.Prefix
 		v.AccessKeyHint = ptr(shown.AccessKeyHint())
 	}
 	return v
@@ -473,8 +520,8 @@ func (h *handler) desktopStorage(w http.ResponseWriter, r *http.Request, _ store
 const storageProbeTimeout = 30 * time.Second
 
 // saveDesktopStorage registers or replaces the storage. The server first proves the configuration
-// works by uploading, reading back without keys and deleting a small object; a configuration that
-// fails is not saved. Omitting secretKey keeps the registered one.
+// works by uploading, reading back and deleting a small object with presigned links; a
+// configuration that fails is not saved. Omitting secretKey keeps the registered one.
 func (h *handler) saveDesktopStorage(w http.ResponseWriter, r *http.Request, u store.User) {
 	s, ok := h.desktopReleases(w)
 	if !ok || !h.maintainer(w, u) {
@@ -485,15 +532,12 @@ func (h *handler) saveDesktopStorage(w http.ResponseWriter, r *http.Request, u s
 		return
 	}
 	var in struct {
-		Endpoint   string  `json:"endpoint"`
-		Bucket     string  `json:"bucket"`
-		Region     string  `json:"region"`
-		Prefix     string  `json:"prefix"`
-		PathStyle  *bool   `json:"pathStyle"`
-		PublicBase string  `json:"publicBase"`
-		AccessKey  string  `json:"accessKey"`
-		SecretKey  *string `json:"secretKey"`
-		Revision   int64   `json:"revision"`
+		Endpoint  string  `json:"endpoint"`
+		Bucket    string  `json:"bucket"`
+		Prefix    string  `json:"prefix"`
+		AccessKey string  `json:"accessKey"`
+		SecretKey *string `json:"secretKey"`
+		Revision  int64   `json:"revision"`
 	}
 	if !decodeStrict(w, r, &in) {
 		return
@@ -511,8 +555,7 @@ func (h *handler) saveDesktopStorage(w http.ResponseWriter, r *http.Request, u s
 		fault(w, http.StatusConflict, "settings_changed")
 		return
 	}
-	next := desktoprelease.Storage{Endpoint: in.Endpoint, Bucket: in.Bucket, Region: in.Region, Prefix: in.Prefix,
-		PathStyle: in.PathStyle == nil || *in.PathStyle, PublicBase: in.PublicBase, AccessKey: in.AccessKey}
+	next := desktoprelease.Storage{Endpoint: in.Endpoint, Bucket: in.Bucket, Prefix: in.Prefix, AccessKey: in.AccessKey}
 	if in.SecretKey != nil && *in.SecretKey != "" {
 		next.SecretKey = *in.SecretKey
 	} else if rs.usable != nil {
@@ -569,9 +612,14 @@ func (h *handler) usableStorage(w http.ResponseWriter, r *http.Request, s deskto
 }
 
 type signedRequest struct {
-	Method  string            `json:"method"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Method string `json:"method"`
+	URL    string `json:"url"`
+	// Headers are the headers the signature covers; the client must send exactly these.
+	Headers map[string]string `json:"headers"`
+}
+
+func signed(p desktoprelease.Presigned) signedRequest {
+	return signedRequest{Method: p.Method, URL: p.URL, Headers: p.Headers}
 }
 
 // desktopUpload signs a link to upload one installer. The server chooses the object key from the
@@ -609,21 +657,42 @@ func (h *handler) desktopUpload(w http.ResponseWriter, r *http.Request, u store.
 		return
 	}
 	key := desktoprelease.ObjectKey(storage.Prefix, in.Version, in.SHA256, in.File)
-	put, e := storage.Presign(r.Context(), http.MethodPut, key, desktoprelease.UploadExpiry, h.now())
-	if e != nil {
-		internal(w, "presign desktop upload", e)
-		return
-	}
+	put := storage.Presign(http.MethodPut, key, desktoprelease.LinkExpiry, h.now())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"key":       key,
-		"upload":    signedRequest{Method: put.Method, URL: put.URL, Headers: map[string]string{"content-type": "application/octet-stream"}},
-		"publicUrl": storage.PublicURL(key),
-		"expiresAt": put.ExpiresAt,
+		"key": key, "method": put.Method, "url": put.URL, "headers": put.Headers, "expiresAt": put.ExpiresAt,
 	})
 }
 
-// desktopUploadProbe signs an upload and a delete of a fresh test object, for the admin tool's
-// storage test.
+// signDesktopDownload signs a 15-minute GET of one object under the prefix, so the admin tool can
+// download what it uploaded and check it before registering the release.
+func (h *handler) signDesktopDownload(w http.ResponseWriter, r *http.Request, u store.User) {
+	s, ok := h.desktopReleases(w)
+	if !ok || !h.maintainer(w, u) {
+		return
+	}
+	storage, ok := h.usableStorage(w, r, s)
+	if !ok {
+		return
+	}
+	var in struct {
+		Key string `json:"key"`
+	}
+	if !decodeStrict(w, r, &in) {
+		return
+	}
+	if storage.Prefix == "" || !desktoprelease.ValidKey(storage.Prefix, in.Key) {
+		fault(w, http.StatusBadRequest, "invalid_key")
+		return
+	}
+	get := storage.Presign(http.MethodGet, in.Key, desktoprelease.LinkExpiry, h.now())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key": in.Key, "method": get.Method, "url": get.URL, "headers": get.Headers, "expiresAt": get.ExpiresAt,
+	})
+}
+
+// desktopUploadProbe signs an upload and a download of one fresh test object under
+// <prefix>/_probe/, for the admin tool's own storage test. The gateway refuses presigned deletes,
+// so the tool cleans up through DELETE /uploads/probe instead.
 func (h *handler) desktopUploadProbe(w http.ResponseWriter, r *http.Request, u store.User) {
 	s, ok := h.desktopReleases(w)
 	if !ok || !h.maintainer(w, u) {
@@ -633,23 +702,45 @@ func (h *handler) desktopUploadProbe(w http.ResponseWriter, r *http.Request, u s
 	if !ok {
 		return
 	}
-	key := storage.ProbeKey()
-	put, e := storage.Presign(r.Context(), http.MethodPut, key, desktoprelease.UploadExpiry, h.now())
-	if e != nil {
-		internal(w, "presign desktop probe", e)
-		return
-	}
-	del, e := storage.Presign(r.Context(), http.MethodDelete, key, desktoprelease.UploadExpiry, h.now())
-	if e != nil {
-		internal(w, "presign desktop probe", e)
-		return
-	}
+	key, now := storage.ProbeKey(), h.now()
+	put := storage.Presign(http.MethodPut, key, desktoprelease.LinkExpiry, now)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"upload":    signedRequest{Method: put.Method, URL: put.URL},
-		"delete":    signedRequest{Method: del.Method, URL: del.URL},
-		"publicUrl": storage.PublicURL(key),
+		"key":       key,
+		"upload":    signed(put),
+		"download":  signed(storage.Presign(http.MethodGet, key, desktoprelease.LinkExpiry, now)),
 		"expiresAt": put.ExpiresAt,
 	})
+}
+
+// deleteDesktopProbe removes a test object for good: the server lists its versions and delete
+// markers and deletes each by version id, signing the requests itself. Only keys under
+// <prefix>/_probe/ are accepted, so this cannot remove an installer.
+func (h *handler) deleteDesktopProbe(w http.ResponseWriter, r *http.Request, u store.User) {
+	s, ok := h.desktopReleases(w)
+	if !ok || !h.maintainer(w, u) {
+		return
+	}
+	storage, ok := h.usableStorage(w, r, s)
+	if !ok {
+		return
+	}
+	key := r.URL.Query().Get("key")
+	if !desktoprelease.ValidKey(storage.Prefix, key) || !strings.HasPrefix(key, storage.ProbeDir()+"/") {
+		fault(w, http.StatusBadRequest, "invalid_key")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storageProbeTimeout)
+	defer cancel()
+	if e := storage.DeleteAllVersions(ctx, &http.Client{Timeout: storageProbeTimeout}, key, h.now()); e != nil {
+		var re *desktoprelease.RequestError
+		reason := "删除失败"
+		if errors.As(e, &re) {
+			reason = re.Error()
+		}
+		faultWithParams(w, http.StatusBadGateway, "storage_unreachable", map[string]string{"reason": reason})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *handler) desktopTeamSettings(w http.ResponseWriter, r *http.Request, _ store.User) {

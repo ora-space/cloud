@@ -3,7 +3,7 @@
   "info": {
     "title": "Temporary v2 desktop releases",
     "version": "1.0.0",
-    "description": "Ora desktop updates served by v2-server instead of GitHub. /api/v2/desktop-updates is public: desktops check for updates, take a download ticket and report the download. /api/v2/desktop-releases is for signed-in users (web session or desktop bearer token) and is what an external admin tool uses to register and activate releases, tune the download quota, keep the storage and sign upload links. Writes are limited to V2_DESKTOP_RELEASE_MAINTAINERS when it is set. Nothing here names a tenant."
+    "description": "Ora desktop updates served by v2-server instead of GitHub. /api/v2/desktop-updates is public: desktops check for updates, take a download ticket, download through the server and report the download. /api/v2/desktop-releases is for signed-in users (web session or desktop bearer token) and is what an external admin tool uses to register and activate releases, tune the download quota, keep the storage and sign upload links. Installers live in a private S3-compatible bucket addressed path style and signed with AWS Signature Version 2; nothing in it is public, so every upload and download goes through a short-lived presigned link the server signs. Writes are limited to V2_DESKTOP_RELEASE_MAINTAINERS when it is set. Nothing here names a tenant."
   },
   "paths": {
     "/api/v2/desktop-updates/latest": {
@@ -214,7 +214,7 @@
         "tags": [
           "desktop-releases"
         ],
-        "description": "Registers a release. It does not become active. The server checks formats only; it neither downloads the package nor verifies the signature.",
+        "description": "Registers a release. It does not become active. Each package names its object key under the storage prefix; the server checks formats only and neither downloads the package nor verifies the signature. Needs configured storage.",
         "security": [
           {
             "desktopToken": []
@@ -265,7 +265,7 @@
             }
           },
           "409": {
-            "description": "release_exists",
+            "description": "release_exists, or storage_not_configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -298,93 +298,6 @@
           }
         }
       ],
-      "patch": {
-        "operationId": "patchDesktopRelease",
-        "tags": [
-          "desktop-releases"
-        ],
-        "description": "Changes links, release notes or adds platforms. A release that has been active accepts only new links for its platforms.",
-        "security": [
-          {
-            "desktopToken": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Changed.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Release"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "unauthenticated: no valid session cookie or bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "not_maintainer: V2_DESKTOP_RELEASE_MAINTAINERS is set and does not list the caller",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "invalid_release or invalid_json: the body is not one JSON object of known fields",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "release_not_found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "release_locked",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReleasePatch"
-              }
-            }
-          }
-        }
-      },
       "delete": {
         "operationId": "deleteDesktopRelease",
         "tags": [
@@ -728,7 +641,7 @@
         "tags": [
           "desktop-releases"
         ],
-        "description": "Registers or replaces the storage. The server uploads, reads back without keys and deletes a test object first, and saves only when that works.",
+        "description": "Registers or replaces the storage. The server uploads and reads back a test object with presigned links, then deletes every version of it, and saves only when that works. Omit secretKey to keep the registered one.",
         "security": [
           {
             "desktopToken": []
@@ -807,7 +720,7 @@
         "tags": [
           "desktop-releases"
         ],
-        "description": "Signs a 15-minute PUT link for one installer at a key the server derives from version and SHA-256.",
+        "description": "Signs a 15-minute PUT link for one installer at a key the server derives from version and SHA-256. Send the body with exactly the returned headers (none today).",
         "security": [
           {
             "desktopToken": []
@@ -886,7 +799,7 @@
         "tags": [
           "desktop-releases"
         ],
-        "description": "Signs a PUT and a DELETE of a fresh <prefix>/connection-test-<random>.txt for a storage test.",
+        "description": "Signs a PUT and a GET of a fresh <prefix>/_probe/connection-test-<random>.txt for a storage test. The gateway refuses presigned deletes; clean up with DELETE on this path.",
         "security": [
           {
             "desktopToken": []
@@ -943,6 +856,86 @@
             "application/json": {
               "schema": {
                 "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteDesktopProbe",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Removes a test object for good: the server lists its versions and delete markers and deletes each by version id. Only keys under <prefix>/_probe/ are accepted.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted, every version."
+          },
+          "400": {
+            "description": "invalid_key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: V2_DESKTOP_RELEASE_MAINTAINERS is set and does not list the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "storage_unreachable (params.reason)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           }
@@ -1135,6 +1128,168 @@
           }
         ]
       }
+    },
+    "/api/v2/desktop-updates/download": {
+      "get": {
+        "operationId": "downloadDesktopUpdate",
+        "tags": [
+          "desktop-updates"
+        ],
+        "description": "Public: the package url of the manifest. When install holds a live (unreported, unexpired) ticket for this version and platform, redirects to a 15-minute presigned GET of the package in the private bucket; the updater follows the redirect.",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "install",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the presigned download.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ticket_required: no live ticket for this install, version and platform; ask for a ticket",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_not_active: not the active release or no package for the platform (check again); storage_not_configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/desktop-releases/downloads/sign": {
+      "post": {
+        "operationId": "signDesktopDownload",
+        "tags": [
+          "desktop-releases"
+        ],
+        "description": "Signs a 15-minute GET of one object under the storage prefix, so the admin tool can check an upload before registering it.",
+        "security": [
+          {
+            "desktopToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSignRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_key or invalid_json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated: no valid session cookie or bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_maintainer: V2_DESKTOP_RELEASE_MAINTAINERS is set and does not list the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "storage_not_configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1211,7 +1366,7 @@
                 "signature"
               ]
             },
-            "description": "Only the platform asked for, keyed <target>-<arch>."
+            "description": "Only the platform asked for, keyed <target>-<arch>. url is this server's /api/v2/desktop-updates/download for that platform and install."
           },
           "download": {
             "type": "object",
@@ -1347,9 +1502,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "url": {
+          "key": {
             "type": "string",
-            "format": "uri"
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$",
+            "description": "Object key in the bucket: <prefix>/<version>/…/<installer file named after the version>."
           },
           "signature": {
             "type": "string",
@@ -1367,7 +1524,7 @@
           }
         },
         "required": [
-          "url",
+          "key",
           "signature",
           "sha256",
           "size"
@@ -1402,38 +1559,6 @@
           "version",
           "packages"
         ]
-      },
-      "ReleasePatch": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "releaseNotes": {
-            "type": "object"
-          },
-          "packages": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "url": {
-                  "type": "string"
-                },
-                "signature": {
-                  "type": "string"
-                },
-                "sha256": {
-                  "type": "string"
-                },
-                "size": {
-                  "type": "integer"
-                }
-              },
-              "required": []
-            }
-          }
-        },
-        "required": []
       },
       "Release": {
         "type": "object",
@@ -1899,21 +2024,13 @@
             "nullable": true
           },
           "endpoint": {
-            "type": "string"
+            "type": "string",
+            "description": "Origin of the S3-compatible gateway; objects are <endpoint>/<bucket>/<key>."
           },
           "bucket": {
             "type": "string"
           },
-          "region": {
-            "type": "string"
-          },
           "prefix": {
-            "type": "string"
-          },
-          "pathStyle": {
-            "type": "boolean"
-          },
-          "publicBase": {
             "type": "string"
           },
           "accessKeyHint": {
@@ -1939,10 +2056,7 @@
           "source",
           "endpoint",
           "bucket",
-          "region",
           "prefix",
-          "pathStyle",
-          "publicBase",
           "revision",
           "registrable"
         ]
@@ -1957,16 +2071,7 @@
           "bucket": {
             "type": "string"
           },
-          "region": {
-            "type": "string"
-          },
           "prefix": {
-            "type": "string"
-          },
-          "pathStyle": {
-            "type": "boolean"
-          },
-          "publicBase": {
             "type": "string"
           },
           "accessKey": {
@@ -1990,12 +2095,17 @@
       "SignedRequest": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "method",
+          "url",
+          "headers"
+        ],
         "properties": {
           "method": {
             "type": "string",
             "enum": [
               "PUT",
-              "DELETE"
+              "GET"
             ]
           },
           "url": {
@@ -2005,13 +2115,10 @@
             "type": "object",
             "additionalProperties": {
               "type": "string"
-            }
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today: Content-Type is signed empty."
           }
-        },
-        "required": [
-          "method",
-          "url"
-        ]
+        }
       },
       "UploadRequest": {
         "type": "object",
@@ -2046,53 +2153,67 @@
       "UploadGrant": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "key",
+          "method",
+          "url",
+          "headers",
+          "expiresAt"
+        ],
         "properties": {
           "key": {
             "type": "string",
             "description": "<prefix>/<version>/<sha256[:12]>/<file>"
           },
-          "upload": {
-            "$ref": "#/components/schemas/SignedRequest"
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "GET"
+            ]
           },
-          "publicUrl": {
-            "type": "string"
+          "url": {
+            "type": "string",
+            "description": "Presigned with Signature Version 2 query parameters (AWSAccessKeyId, Expires, Signature)."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today."
           },
           "expiresAt": {
             "type": "string",
             "format": "date-time"
           }
-        },
-        "required": [
-          "key",
-          "upload",
-          "publicUrl",
-          "expiresAt"
-        ]
+        }
       },
       "ProbeGrant": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "key",
+          "upload",
+          "download",
+          "expiresAt"
+        ],
         "properties": {
+          "key": {
+            "type": "string",
+            "description": "<prefix>/_probe/connection-test-<random>.txt"
+          },
           "upload": {
             "$ref": "#/components/schemas/SignedRequest"
           },
-          "delete": {
+          "download": {
             "$ref": "#/components/schemas/SignedRequest"
-          },
-          "publicUrl": {
-            "type": "string"
           },
           "expiresAt": {
             "type": "string",
             "format": "date-time"
           }
-        },
-        "required": [
-          "upload",
-          "delete",
-          "publicUrl",
-          "expiresAt"
-        ]
+        }
       },
       "Sources": {
         "type": "object",
@@ -2251,6 +2372,60 @@
           "hours",
           "versions"
         ]
+      },
+      "SignedLink": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "method",
+          "url",
+          "headers",
+          "expiresAt"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "GET"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "Presigned with Signature Version 2 query parameters (AWSAccessKeyId, Expires, Signature)."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the signature covers; send exactly these. Empty today."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DownloadSignRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+          }
+        }
       }
     }
   }

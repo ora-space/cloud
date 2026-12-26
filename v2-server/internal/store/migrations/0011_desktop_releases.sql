@@ -2,8 +2,8 @@
 -- cannot reach GitHub. These tables are platform-wide, not per tenant: there is one desktop.
 -- Actors are recorded by id (nulled if the account row goes) and by the display name they had.
 
--- A registered release and its packages, keyed by platform ("windows-x86_64"): url, signature,
--- sha256 and size. source_commit is the commit the packages were built from, absent for imported
+-- A registered release and its packages, keyed by platform ("windows-x86_64"): the object key in
+-- the private bucket, signature, sha256 and size. source_commit is the commit the packages were built from, absent for imported
 -- packages.
 CREATE TABLE v2_desktop_releases (
 	version       text PRIMARY KEY,
@@ -18,7 +18,8 @@ CREATE TABLE v2_desktop_releases (
 
 -- Append-only switches of the active release; the last row is the active one and a null version
 -- pauses updates. The active release is never stored elsewhere, so the two cannot disagree. A
--- release that appears here has been active and is locked: only its links may change.
+-- release that appears here has been active and is locked: it cannot be deleted and its path takes
+-- no more uploads.
 CREATE TABLE v2_desktop_release_activations (
 	id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	version  text REFERENCES v2_desktop_releases (version),
@@ -112,10 +113,7 @@ CREATE TABLE v2_desktop_release_storage (
 	singleton     boolean PRIMARY KEY DEFAULT true CHECK (singleton),
 	endpoint      text NOT NULL,
 	bucket        text NOT NULL,
-	region        text NOT NULL,
 	prefix        text NOT NULL,
-	path_style    boolean NOT NULL,
-	public_base   text NOT NULL,
 	access_key    text NOT NULL,
 	sealed_keys   bytea NOT NULL,
 	revision      bigint NOT NULL,

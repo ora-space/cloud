@@ -8,12 +8,12 @@ import (
 )
 
 func validPackage() Package {
-	return Package{URL: "https://s3.example.com/ora/desktop/0.9.1/3f9a1c20b7de/Ora_0.9.1_x64-setup.exe", Signature: "sig", SHA256: strings.Repeat("a", 64), Size: 46137344}
+	return Package{Key: "desktop/0.9.1/3f9a1c20b7de/Ora_0.9.1_x64-setup.exe", Signature: "sig", SHA256: strings.Repeat("a", 64), Size: 46137344}
 }
 
 func TestReleaseNormalize(t *testing.T) {
 	ok := Release{Version: "0.9.1", Commit: "5e7d4338", Packages: map[string]Package{"windows-x86_64": validPackage()}}
-	if e := ok.Normalize(); e != nil || string(ok.ReleaseNotes) != `{"schema":1,"versions":[]}` {
+	if e := ok.Normalize("desktop"); e != nil || string(ok.ReleaseNotes) != `{"schema":1,"versions":[]}` {
 		t.Fatalf("valid release = %v notes %s", e, ok.ReleaseNotes)
 	}
 	for name, mutate := range map[string]func(*Release){
@@ -27,9 +27,19 @@ func TestReleaseNormalize(t *testing.T) {
 			p.Signature = ""
 			r.Packages = map[string]Package{"windows-x86_64": p}
 		},
-		"ftp url": func(r *Release) {
+		"key outside the prefix": func(r *Release) {
 			p := validPackage()
-			p.URL = "ftp://example.com/a.exe"
+			p.Key = "other/0.9.1/3f9a1c20b7de/Ora_0.9.1_x64-setup.exe"
+			r.Packages = map[string]Package{"windows-x86_64": p}
+		},
+		"key of another version": func(r *Release) {
+			p := validPackage()
+			p.Key = "desktop/0.9.0/3f9a1c20b7de/Ora_0.9.1_x64-setup.exe"
+			r.Packages = map[string]Package{"windows-x86_64": p}
+		},
+		"key not an installer": func(r *Release) {
+			p := validPackage()
+			p.Key = "desktop/0.9.1/3f9a1c20b7de/notes.txt"
 			r.Packages = map[string]Package{"windows-x86_64": p}
 		},
 		"sha256": func(r *Release) {
@@ -46,45 +56,31 @@ func TestReleaseNormalize(t *testing.T) {
 	} {
 		r := Release{Version: "0.9.1", Packages: map[string]Package{"windows-x86_64": validPackage()}}
 		mutate(&r)
-		if e := r.Normalize(); !errors.Is(e, ErrInvalidRelease) {
+		if e := r.Normalize("desktop"); !errors.Is(e, ErrInvalidRelease) {
 			t.Errorf("%s: %v, want invalid", name, e)
 		}
 	}
 }
 
-func TestPatchOnlyChangesLinksOnceActive(t *testing.T) {
-	current := map[string]Package{"windows-x86_64": validPackage()}
-	notes := json.RawMessage(`{"schema":1,"versions":[]}`)
-	link := "https://cdn.example.com/Ora_0.9.1_x64-setup.exe"
-	linux := validPackage()
-	linuxPatch := PackagePatch{URL: &linux.URL, Signature: &linux.Signature, SHA256: &linux.SHA256, Size: &linux.Size}
-
-	got, _, e := Patch{Packages: map[string]PackagePatch{"windows-x86_64": {URL: &link}}}.Apply(current, notes, true)
-	if e != nil || got["windows-x86_64"].URL != link || got["windows-x86_64"].Signature != "sig" {
-		t.Fatalf("link change on locked = %v %v", got, e)
-	}
-	if current["windows-x86_64"].URL == link {
-		t.Fatal("Apply changed its input")
-	}
-	sig := "other"
-	for name, p := range map[string]Patch{
-		"notes":     {ReleaseNotes: json.RawMessage(`{"schema":1,"versions":[{"version":"0.9.1"}]}`)},
-		"platform":  {Packages: map[string]PackagePatch{"linux-x86_64": linuxPatch}},
-		"signature": {Packages: map[string]PackagePatch{"windows-x86_64": {Signature: &sig}}},
+func TestObjectKeys(t *testing.T) {
+	for key, want := range map[string]bool{
+		"desktop/0.9.1/3f9a1c20b7de/Ora_0.9.1_x64-setup.exe": true,
+		"desktop/0.9.1/Ora_0.9.1_x64-setup.exe":              true,
+		"desktop/0.9.1/a/../Ora_0.9.1_x64-setup.exe":         false,
+		"desktop//0.9.1/Ora_0.9.1_x64-setup.exe":             false,
+		"desktop/0.9.1/a b/Ora_0.9.1_x64-setup.exe":          false,
+		"desktop-old/0.9.1/Ora_0.9.1_x64-setup.exe":          false,
+		"/desktop/0.9.1/Ora_0.9.1_x64-setup.exe":             false,
 	} {
-		if _, _, e := p.Apply(current, notes, true); !errors.Is(e, ErrReleaseLocked) {
-			t.Errorf("locked %s = %v, want locked", name, e)
-		}
-		if _, _, e := p.Apply(current, notes, false); e != nil {
-			t.Errorf("unlocked %s = %v", name, e)
+		if got := ValidPackageKey("desktop", "0.9.1", key); got != want {
+			t.Errorf("package key %q = %v, want %v", key, got, want)
 		}
 	}
-	bad := "ftp://x"
-	if _, _, e := (Patch{Packages: map[string]PackagePatch{"windows-x86_64": {URL: &bad}}}).Apply(current, notes, true); !errors.Is(e, ErrInvalidRelease) {
-		t.Fatalf("bad link = %v", e)
+	if !ValidPackageKey("", "0.9.1", "0.9.1/x/Ora_0.9.1_x64-setup.exe") || ValidPackageKey("", "0.9.1", "0.9.10/Ora_0.9.1_x64-setup.exe") {
+		t.Error("keys without a prefix")
 	}
-	if _, _, e := (Patch{Packages: map[string]PackagePatch{"linux-x86_64": {URL: &link}}}).Apply(current, notes, false); !errors.Is(e, ErrInvalidRelease) {
-		t.Fatalf("new platform with only a link = %v", e)
+	if !ValidKey("desktop", "desktop/connection-test-1.txt") || ValidKey("desktop", "elsewhere/a.txt") || ValidKey("desktop", "desktop/.hidden") {
+		t.Error("ValidKey")
 	}
 }
 

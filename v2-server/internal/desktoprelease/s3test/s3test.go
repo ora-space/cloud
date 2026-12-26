@@ -1,12 +1,14 @@
-// Package s3test is an in-memory, path-style S3 endpoint for tests. It accepts only requests
-// presigned with SigV4 query parameters for its own keys, verifying the signature itself, and
-// serves objects to anonymous GETs like a public-read bucket.
+// Package s3test is an in-memory, path-style, versioned, private S3 bucket for tests. Like the
+// storage gateway desktop releases use, it accepts only AWS Signature Version 2, verified against
+// its own keys with the expiry enforced: the presigned query form for GET and PUT only, and the
+// Authorization header form for everything, including DELETE and listing versions
+// (GET /<bucket>/?versions&prefix=). Anonymous requests and SigV4 are refused.
 package s3test
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/sha1"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,27 +24,35 @@ import (
 // Server is a fake bucket.
 type Server struct {
 	*httptest.Server
-	Bucket, Region, AccessKey, SecretKey string
+	Bucket, AccessKey, SecretKey string
 
 	mu          sync.Mutex
-	objects     map[string][]byte
+	versions    map[string][]version // oldest first
+	nextVersion int
 	denyWrites  bool
-	privateRead bool
 	requests    map[string]int
 }
 
-// DenyWrites makes every signed request fail with AccessDenied.
+// version is one stored version of a key; a delete marker has no body.
+type version struct {
+	id     string
+	body   []byte
+	marker bool
+}
+
+// New starts a fake bucket closed with the test.
+func New(t testing.TB) *Server {
+	s := &Server{Bucket: "ora", AccessKey: "AKIDTEST0001", SecretKey: "secret-key-for-tests", versions: map[string][]version{}, requests: map[string]int{}}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// DenyWrites makes every signed PUT and DELETE fail with AccessDenied.
 func (s *Server) DenyWrites(deny bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.denyWrites = deny
-}
-
-// PrivateRead refuses anonymous reads, like a bucket without public read.
-func (s *Server) PrivateRead(private bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.privateRead = private
 }
 
 // Requests counts the requests made with method.
@@ -52,28 +62,42 @@ func (s *Server) Requests(method string) int {
 	return s.requests[method]
 }
 
-// New starts a fake bucket closed with the test.
-func New(t testing.TB) *Server {
-	s := &Server{Bucket: "ora", Region: "us-east-1", AccessKey: "AKIDTEST0001", SecretKey: "secret-key-for-tests", objects: map[string][]byte{}, requests: map[string]int{}}
-	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
-	t.Cleanup(s.Close)
-	return s
+// Put stores an object directly, as if uploaded.
+func (s *Server) Put(key string, body []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.add(key, version{body: body})
 }
 
-// Object returns a stored object.
+func (s *Server) add(key string, v version) string {
+	s.nextVersion++
+	v.id = "v" + strconv.Itoa(s.nextVersion)
+	s.versions[key] = append(s.versions[key], v)
+	return v.id
+}
+
+// Object returns the current version of an object.
 func (s *Server) Object(key string) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, ok := s.objects[key]
-	return b, ok
+	return s.current(key)
 }
 
-// Keys lists the stored object keys.
+func (s *Server) current(key string) ([]byte, bool) {
+	vs := s.versions[key]
+	if len(vs) == 0 || vs[len(vs)-1].marker {
+		return nil, false
+	}
+	return vs[len(vs)-1].body, true
+}
+
+// Keys lists every key that still holds a version or a delete marker: a key deleted without its
+// version id stays listed, as a versioned bucket keeps it.
 func (s *Server) Keys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keys := make([]string, 0, len(s.objects))
-	for k := range s.objects {
+	keys := make([]string, 0, len(s.versions))
+	for k := range s.versions {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -88,105 +112,162 @@ func fail(w http.ResponseWriter, status int, code string) {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.requests[r.Method]++
-	deny, private := s.denyWrites, s.privateRead
+	deny := s.denyWrites
 	s.mu.Unlock()
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+s.Bucket+"/")
-	if !ok || key == "" {
+	listing := ok && key == "" && r.Method == http.MethodGet && r.URL.Query().Has("versions")
+	if !ok || (key == "" && !listing) {
 		fail(w, http.StatusNotFound, "NoSuchBucket")
-		return
-	}
-	if r.URL.Query().Get("X-Amz-Signature") == "" {
-		if r.Method != http.MethodGet || private {
-			fail(w, http.StatusForbidden, "AccessDenied")
-			return
-		}
-		s.mu.Lock()
-		b, found := s.objects[key]
-		s.mu.Unlock()
-		if !found {
-			fail(w, http.StatusNotFound, "NoSuchKey")
-			return
-		}
-		_, _ = w.Write(b)
 		return
 	}
 	if code := s.verify(r); code != "" {
 		fail(w, http.StatusForbidden, code)
 		return
 	}
-	if deny {
+	// The gateway refuses presigned deletes and listings.
+	if r.Header.Get("Authorization") == "" && (r.Method == http.MethodDelete || listing) {
+		fail(w, http.StatusForbidden, "SignatureDoesNotMatch")
+		return
+	}
+	if listing {
+		s.list(w, r.URL.Query().Get("prefix"))
+		return
+	}
+	if deny && r.Method != http.MethodGet {
 		fail(w, http.StatusForbidden, "AccessDenied")
 		return
 	}
+	versionID := r.URL.Query().Get("versionId")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch r.Method {
+	case http.MethodGet:
+		b, found := s.current(key)
+		if !found {
+			fail(w, http.StatusNotFound, "NoSuchKey")
+			return
+		}
+		_, _ = w.Write(b)
 	case http.MethodPut:
 		b, _ := io.ReadAll(r.Body)
-		s.objects[key] = b
+		w.Header().Set("x-amz-version-id", s.add(key, version{body: b}))
 	case http.MethodDelete:
-		delete(s.objects, key)
+		if versionID == "" {
+			// A versioned bucket keeps the data and adds a delete marker.
+			s.add(key, version{marker: true})
+		} else {
+			var kept []version
+			for _, v := range s.versions[key] {
+				if v.id != versionID {
+					kept = append(kept, v)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.versions, key)
+			} else {
+				s.versions[key] = kept
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		fail(w, http.StatusMethodNotAllowed, "MethodNotAllowed")
 	}
 }
 
-// verify recomputes the presigned request's SigV4 signature and reports the S3 error code of a
+// list answers ListObjectVersions for prefix, one page, newest version first per key.
+func (s *Server) list(w http.ResponseWriter, prefix string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var b strings.Builder
+	b.WriteString("<ListVersionsResult><IsTruncated>false</IsTruncated>")
+	keys := make([]string, 0, len(s.versions))
+	for k := range s.versions {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		vs := s.versions[k]
+		for i := len(vs) - 1; i >= 0; i-- {
+			tag := "Version"
+			if vs[i].marker {
+				tag = "DeleteMarker"
+			}
+			fmt.Fprintf(&b, "<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest></%s>", tag, k, vs[i].id, i == len(vs)-1, tag)
+		}
+	}
+	b.WriteString("</ListVersionsResult>")
+	_, _ = io.WriteString(w, b.String())
+}
+
+// subresources are the query parameters Signature Version 2 includes in the canonical resource.
+var subresources = map[string]bool{"versionId": true, "versions": true, "acl": true, "uploads": true, "uploadId": true, "partNumber": true}
+
+// verify recomputes the request's Signature Version 2 and reports the S3 error code of a
 // mismatch, or "" when the request is valid.
 func (s *Server) verify(r *http.Request) string {
 	q := r.URL.Query()
-	date := q.Get("X-Amz-Date")
-	scope := date[:min(8, len(date))] + "/" + s.Region + "/s3/aws4_request"
-	if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || q.Get("X-Amz-SignedHeaders") != "host" {
-		return "AuthorizationQueryParametersError"
-	}
-	if q.Get("X-Amz-Credential") != s.AccessKey+"/"+scope {
-		return "InvalidAccessKeyId"
-	}
-	signed, e := time.Parse("20060102T150405Z", date)
-	expires, e2 := strconv.Atoi(q.Get("X-Amz-Expires"))
-	if e != nil || e2 != nil || time.Now().After(signed.Add(time.Duration(expires)*time.Second)) {
+	var accessKey, signature, date string
+	switch auth := r.Header.Get("Authorization"); {
+	case auth != "":
+		cred, ok := strings.CutPrefix(auth, "AWS ")
+		if !ok {
+			return "InvalidArgument" // SigV4 and other schemes
+		}
+		accessKey, signature, _ = strings.Cut(cred, ":")
+		sent := r.Header.Get("x-amz-date")
+		if sent == "" {
+			// Without x-amz-date the Date header is signed; with it, the Date line is empty.
+			sent, date = r.Header.Get("Date"), r.Header.Get("Date")
+		}
+		at, e := http.ParseTime(sent)
+		if e != nil || time.Since(at).Abs() > 15*time.Minute {
+			return "RequestTimeTooSkewed"
+		}
+	case q.Has("AWSAccessKeyId"):
+		accessKey, signature, date = q.Get("AWSAccessKeyId"), q.Get("Signature"), q.Get("Expires")
+		expires, e := strconv.ParseInt(date, 10, 64)
+		if e != nil || time.Now().Unix() > expires {
+			return "AccessDenied"
+		}
+	default:
 		return "AccessDenied"
 	}
-	var params []string
-	for k, vs := range q {
-		if k == "X-Amz-Signature" {
-			continue
-		}
-		for _, v := range vs {
-			params = append(params, encode(k)+"="+encode(v))
+	if accessKey != s.AccessKey {
+		return "InvalidAccessKeyId"
+	}
+	var amz []string
+	for name, values := range r.Header {
+		if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-") {
+			amz = append(amz, lower+":"+strings.Join(values, ","))
 		}
 	}
-	sort.Strings(params)
-	canonical := strings.Join([]string{r.Method, r.URL.EscapedPath(), strings.Join(params, "&"), "host:" + r.Host, "", "host", "UNSIGNED-PAYLOAD"}, "\n")
-	sum := sha256.Sum256([]byte(canonical))
-	toSign := "AWS4-HMAC-SHA256\n" + date + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
-	k := mac([]byte("AWS4"+s.SecretKey), date[:8])
-	for _, part := range []string{s.Region, "s3", "aws4_request"} {
-		k = mac(k, part)
+	sort.Strings(amz)
+	resource := r.URL.EscapedPath()
+	var subs []string
+	for name, values := range q {
+		if subresources[name] {
+			if values[0] == "" {
+				subs = append(subs, name)
+			} else {
+				subs = append(subs, name+"="+values[0])
+			}
+		}
 	}
-	if !hmac.Equal([]byte(hex.EncodeToString(mac(k, toSign))), []byte(q.Get("X-Amz-Signature"))) {
+	sort.Strings(subs)
+	if len(subs) > 0 {
+		resource += "?" + strings.Join(subs, "&")
+	}
+	toSign := r.Method + "\n" + r.Header.Get("Content-MD5") + "\n" + r.Header.Get("Content-Type") + "\n" + date + "\n"
+	for _, h := range amz {
+		toSign += h + "\n"
+	}
+	toSign += resource
+	mac := hmac.New(sha1.New, []byte(s.SecretKey))
+	mac.Write([]byte(toSign))
+	if !hmac.Equal([]byte(base64.StdEncoding.EncodeToString(mac.Sum(nil))), []byte(signature)) {
 		return "SignatureDoesNotMatch"
 	}
 	return ""
-}
-
-func mac(key []byte, data string) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write([]byte(data))
-	return h.Sum(nil)
-}
-
-func encode(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || strings.IndexByte("-_.~", c) >= 0 {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
-		}
-	}
-	return b.String()
 }
