@@ -362,6 +362,45 @@ func TestDesktopQuotaAdjustsByRounds(t *testing.T) {
 	}
 }
 
+// A repeated report still runs the expiry; when that expiry completes a round, the new quota and
+// round must be saved with the quota change it recorded.
+func TestDesktopRepeatedReportSavesARoundItsExpiryCompleted(t *testing.T) {
+	f := newDesktopFixture(t)
+	f.register(t, "0.9.1")
+	f.settings(t, `{"minConcurrent":2,"maxConcurrent":10,"sampleSize":5,"increaseStep":2,"targetSeconds":20}`)
+	f.activate(t, "0.9.1")
+	var before int64
+	if e := f.db.QueryRow(f.ctx, `SELECT round FROM v2_desktop_distribution`).Scan(&before); e != nil {
+		t.Fatal(e)
+	}
+	t1, t2 := f.grant(t, "a", "0.9.1"), f.grant(t, "b", "0.9.1")
+	if w := f.grant(t, "w", "0.9.1"); w.Status != "wait" {
+		t.Fatalf("third install = %+v", w)
+	}
+	f.report(t, t1.Ticket, true, 5)
+	f.report(t, t2.Ticket, true, 5)
+	t3, t4 := f.grant(t, "c", "0.9.1"), f.grant(t, "d", "0.9.1")
+	f.report(t, t3.Ticket, true, 5)
+	f.report(t, t4.Ticket, true, 5)
+	f.grant(t, "e", "0.9.1")
+	// The fifth ticket expires; the next call to settle it is a repeat of an earlier report.
+	f.now = f.now.Add(time.Hour)
+	f.report(t, t1.Ticket, true, 5)
+
+	var quota float64
+	var round int64
+	if e := f.db.QueryRow(f.ctx, `SELECT quota, round FROM v2_desktop_distribution`).Scan(&quota, &round); e != nil {
+		t.Fatal(e)
+	}
+	var to int
+	if e := f.db.QueryRow(f.ctx, `SELECT to_quota FROM v2_desktop_quota_changes ORDER BY id DESC LIMIT 1`).Scan(&to); e != nil {
+		t.Fatal(e)
+	}
+	if to != 4 || int(quota) != to || round != before+1 {
+		t.Fatalf("distribution quota %v round %d (was %d), latest change to %d", quota, round, before, to)
+	}
+}
+
 func TestDesktopDistributionSettingsRevision(t *testing.T) {
 	f := newDesktopFixture(t)
 	d := f.distribution(t)

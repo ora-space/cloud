@@ -699,9 +699,21 @@ func (s *Store) ReportDesktopTicket(ctx context.Context, id string, r DesktopTic
 	if e != nil {
 		return fmt.Errorf("read desktop ticket: %w", e)
 	}
-	if reported != nil {
-		return tx.Commit(ctx)
+	if reported == nil {
+		if e := d.record(ctx, tx, id, round, sampled, r, now); e != nil {
+			return e
+		}
 	}
+	// expire may have closed a round even when this report is a repeat, so the distribution is
+	// saved on every path.
+	if e := d.save(ctx, tx); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
+}
+
+// record stores a ticket's first report and samples it unless its expiry already did.
+func (d *distribution) record(ctx context.Context, tx pgx.Tx, id string, round int64, sampled bool, r DesktopTicketReport, now time.Time) error {
 	result := "failed"
 	if r.Succeeded {
 		result = "succeeded"
@@ -728,14 +740,9 @@ func (s *Store) ReportDesktopTicket(ctx context.Context, id string, r DesktopTic
 		if r.Duration != nil {
 			d0 = *r.Duration
 		}
-		if e := d.sample(ctx, tx, id, round, r.Succeeded, d0, now); e != nil {
-			return e
-		}
+		return d.sample(ctx, tx, id, round, r.Succeeded, d0, now)
 	}
-	if e := d.save(ctx, tx); e != nil {
-		return e
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // DesktopDownload is one ticket as the download page lists it.
