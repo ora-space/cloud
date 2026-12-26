@@ -78,8 +78,8 @@ func (h *handler) desktopReleases(w http.ResponseWriter) (desktopReleaseStore, b
 	return s, ok
 }
 
-// maintainer refuses a change from an account outside V2_DESKTOP_RELEASE_MAINTAINERS when that
-// list is set.
+// maintainer refuses a change from an account outside V2_DESKTOP_RELEASE_MAINTAINERS; an empty
+// list refuses every change.
 func (h *handler) maintainer(w http.ResponseWriter, u store.User) bool {
 	if h.opts.DesktopReleases.IsMaintainer(u.ID) {
 		return true

@@ -195,7 +195,7 @@ desktop 这边（公开，不需要登录）：
 | `GET /api/v2/desktop-updates/download?version=&target=&arch=&install=` | 这个 `install` 持有这个版本、这个平台未上报且未过期的票时 `302`，`Location` 是包在私有桶里 15 分钟有效的预签名 GET（`Cache-Control: no-store`），updater 自动跟随跳转；没有这样的票 `403 ticket_required`；不是生效版本或没有这个平台的包 `409 version_not_active` |
 | `POST /api/v2/desktop-updates/tickets/{ticket}/report` | `{result: succeeded\|failed, bytes, durationMs, error}`，`204`；只有第一次上报计数，之后重复上报照收不计；票过期后才到的上报只留作参考，不改已记下的结果（过期算失败），也不参与名额调整；票不存在 `404 ticket_not_found`，字段不合法 `400 invalid_ticket_report` |
 
-名额默认按下载耗时自动调整（加性增、乘性减）：每发出 `sampleSize` 张票算一轮，一轮里失败或过期过半、或耗时中位数超过 `targetSeconds` 的 1.5 倍就乘 `decreaseFactor`，中位数不超过目标且这一轮确实有人排队才加 `increaseStep`，都在 `minConcurrent`～`maxConcurrent` 之间；也可以固定（`fixed`）或关闭（`off`，不限）。票过 `ticketTtlSeconds` 没上报算过期，在下次有人领票、上报或查看时顺手结算，没有后台任务。切换生效版本时名额回到下限重新调；暂停（生效版本设为空）不重置。下载票保留 30 天，检查记录保留 90 天，过期的在写入时顺手删除。
+名额默认按下载耗时自动调整（加性增、乘性减）：每发出 `sampleSize` 张票算一轮，一轮里失败或过期达到一半及以上、或耗时中位数超过 `targetSeconds` 的 1.5 倍就乘 `decreaseFactor`，中位数不超过目标且这一轮确实有人排队才加 `increaseStep`，都在 `minConcurrent`～`maxConcurrent` 之间；也可以固定（`fixed`）或关闭（`off`，不限）。票过 `ticketTtlSeconds` 没上报算过期，在下次有人领票、上报或查看时顺手结算，没有后台任务。切换生效版本时名额回到下限重新调；暂停（生效版本设为空）不重置。下载票保留 30 天，检查记录保留 90 天，过期的在写入时顺手删除。
 
 存储桶是私有的，不开公开读：桶里的对象只能凭服务端签的短时链接访问。上传和下载用 Signature Version 2 预签名链接（查询参数 `AWSAccessKeyId`、`Expires`、`Signature`，Content-Type 按空签名，所以上传时不用带特定 Content-Type）；存储网关不接受预签名的 DELETE 和列举，删除和列举由服务端自己用 `Authorization: AWS <AK>:<签名>` 头签名完成。桶开了版本控制，删除测试对象时服务端先列出这个键的全部版本和删除标记，再逐个按 `versionId` 删掉，不留删除标记。
 

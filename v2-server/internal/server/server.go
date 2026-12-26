@@ -152,7 +152,8 @@ type Options struct {
 	MaxPatchBytes int
 	// DesktopReleases is the desktop release configuration (V2_DESKTOP_RELEASE_*): the storage the
 	// deployment configured, if any, and the maintainers allowed to change releases. The zero value
-	// lets storage be registered through the API and every signed-in account maintain releases.
+	// lets storage be registered through the API and denies every release change: an empty
+	// maintainer list makes release management read-only.
 	DesktopReleases desktoprelease.Config
 	// Context is the server's lifetime: work the handler runs beyond any one request, such as a
 	// decomposition verdict other requests share, stops when it ends. Nil uses
