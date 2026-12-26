@@ -83,6 +83,13 @@ func marketCipher() (cipher.AEAD, error) {
 	return cipher.NewGCM(c)
 }
 
+// CredentialKeyAvailable reports whether V2_MARKET_CREDENTIAL_KEY holds a usable key, so callers
+// can refuse to accept a secret they could not encrypt.
+func CredentialKeyAvailable() bool {
+	_, e := marketCipher()
+	return e == nil
+}
+
 // SealMCPSettings binds encrypted scalar overrides to one tenant and plugin identity.
 func SealMCPSettings(values map[string]any, binding string) ([]byte, error) {
 	a, err := marketCipher()
