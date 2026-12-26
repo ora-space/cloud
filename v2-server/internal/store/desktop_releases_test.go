@@ -196,22 +196,79 @@ func TestDesktopTicketsHonorTheQuota(t *testing.T) {
 		}
 	}
 
-	// An unreported ticket expires, frees its slot, and a late report is still recorded once.
+	// An unreported ticket expires and frees its slot. A late report is kept for reference but the
+	// ticket stays expired, and the expiry stays its only sample.
 	f.now = f.now.Add(11 * time.Minute)
 	d = f.distribution(t)
 	if d.Downloading != 0 || d.Totals.Expired != 2 {
 		t.Fatalf("after expiry = %+v", d.Totals)
 	}
+	var sampleMs *int64
+	var sampled bool
+	if e := f.db.QueryRow(f.ctx, `SELECT sample_ms, sampled FROM v2_desktop_tickets WHERE id = $1`, b.Ticket).Scan(&sampleMs, &sampled); e != nil || !sampled {
+		t.Fatal(e)
+	}
 	f.report(t, b.Ticket, true, 700)
 	d = f.distribution(t)
-	if d.Totals.Expired != 1 || d.Totals.Succeeded != 2 {
-		t.Fatalf("late report = %+v", d.Totals)
+	if d.Totals.Expired != 2 || d.Totals.Succeeded != 1 {
+		t.Fatalf("late report changed the result = %+v", d.Totals)
+	}
+	var result, reported string
+	var afterMs *int64
+	if e := f.db.QueryRow(f.ctx, `SELECT result, reported_result, sample_ms FROM v2_desktop_tickets WHERE id = $1`, b.Ticket).Scan(&result, &reported, &afterMs); e != nil {
+		t.Fatal(e)
+	}
+	if result != "expired" || reported != "succeeded" || (afterMs == nil) != (sampleMs == nil) || (afterMs != nil && *afterMs != *sampleMs) {
+		t.Fatalf("late report stored as %s/%s, sample %v → %v", result, reported, sampleMs, afterMs)
 	}
 
 	// Tickets older than 30 days are pruned as a side effect.
 	f.now = f.now.Add(31 * 24 * time.Hour)
 	if d = f.distribution(t); len(d.Recent) != 0 {
 		t.Fatalf("retained %d old tickets", len(d.Recent))
+	}
+}
+
+func TestDesktopTicketsAreReusedOnlyWhileValid(t *testing.T) {
+	f := newDesktopFixture(t)
+	f.register(t, "0.9.1")
+	f.register(t, "0.9.2")
+	f.activate(t, "0.9.1")
+	f.settings(t, `{"mode":"fixed","fixedConcurrent":2}`)
+
+	a := f.grant(t, "a", "0.9.1")
+	// A version switch: the same install asking for the new version gets a new ticket, and the old
+	// one keeps its slot until it is reported or expires.
+	f.activate(t, "0.9.2")
+	f.settings(t, `{"mode":"fixed","fixedConcurrent":2}`)
+	next := f.grant(t, "a", "0.9.2")
+	if next.Status != "granted" || next.Ticket == a.Ticket {
+		t.Fatalf("after the switch = %+v, old %s", next, a.Ticket)
+	}
+	if again := f.grant(t, "a", "0.9.2"); again.Ticket != next.Ticket {
+		t.Fatalf("same version again = %s, want %s", again.Ticket, next.Ticket)
+	}
+	if full := f.grant(t, "b", "0.9.2"); full.Status != "wait" {
+		t.Fatalf("two valid tickets out of two = %+v", full)
+	}
+
+	// After a report the ticket is spent: asking again issues a new one, subject to the quota.
+	f.report(t, next.Ticket, false, 30)
+	retry := f.grant(t, "a", "0.9.2")
+	if retry.Status != "granted" || retry.Ticket == next.Ticket {
+		t.Fatalf("after a report = %+v", retry)
+	}
+
+	// Lowering the quota revokes nothing; it only stops new tickets.
+	f.settings(t, `{"mode":"fixed","fixedConcurrent":1}`)
+	if again := f.grant(t, "a", "0.9.2"); again.Ticket != retry.Ticket {
+		t.Fatalf("held ticket after lowering the quota = %+v", again)
+	}
+	if b := f.grant(t, "b", "0.9.2"); b.Status != "wait" {
+		t.Fatalf("new ticket over the lowered quota = %+v", b)
+	}
+	if _, e := f.store.DesktopDownloadPackage(f.ctx, "a", "0.9.2", "windows-x86_64", f.now); e != nil {
+		t.Fatalf("download with the held ticket = %v", e)
 	}
 }
 

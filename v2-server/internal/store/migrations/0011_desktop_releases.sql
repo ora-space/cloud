@@ -8,7 +8,7 @@
 CREATE TABLE v2_desktop_releases (
 	version       text PRIMARY KEY,
 	source_commit text,
-	release_notes jsonb NOT NULL,
+	release_notes jsonb,
 	packages      jsonb NOT NULL,
 	created_by_id uuid REFERENCES users (id) ON DELETE SET NULL,
 	created_by    text NOT NULL,
@@ -47,7 +47,8 @@ CREATE TABLE v2_desktop_distribution (
 INSERT INTO v2_desktop_distribution DEFAULT VALUES;
 
 -- Download tickets, kept 30 days. A null result is a download in progress; an unreported ticket
--- past expires_at becomes 'expired', a failed sample. sampled marks a ticket already counted
+-- past expires_at becomes 'expired', a failed sample. A report after that keeps the result and is
+-- kept for reference only, in reported_result and the columns after it. sampled marks a ticket already counted
 -- (once at most); sample_ok and sample_ms are set when it counted toward its round's evaluation.
 CREATE TABLE v2_desktop_tickets (
 	id          text PRIMARY KEY,
@@ -60,6 +61,7 @@ CREATE TABLE v2_desktop_tickets (
 	result      text CHECK (result IN ('succeeded', 'failed', 'expired')),
 	finished_at timestamptz,
 	reported_at timestamptz,
+	reported_result text CHECK (reported_result IN ('succeeded', 'failed')),
 	bytes       bigint,
 	duration_ms bigint,
 	error       text,

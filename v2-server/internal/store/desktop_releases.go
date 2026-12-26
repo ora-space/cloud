@@ -154,14 +154,18 @@ func (s *Store) CreateDesktopRelease(ctx context.Context, r desktoprelease.Relea
 	if e != nil {
 		return DesktopRelease{}, e
 	}
-	var commit *string
+	var commit, notes *string
 	if r.Commit != "" {
 		commit = &r.Commit
+	}
+	if r.ReleaseNotes != nil {
+		v := string(r.ReleaseNotes)
+		notes = &v
 	}
 	_, e = s.pool.Exec(ctx, `
 		INSERT INTO v2_desktop_releases (version, source_commit, release_notes, packages, created_by_id, created_by, created_at, updated_at)
 		VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $7)`,
-		r.Version, commit, string(r.ReleaseNotes), string(packages), actor.ID, actor.DisplayName, now)
+		r.Version, commit, notes, string(packages), actor.ID, actor.DisplayName, now)
 	var pe *pgconn.PgError
 	if errors.As(e, &pe) && pe.Code == "23505" {
 		return DesktopRelease{}, ErrDesktopReleaseExists
@@ -549,9 +553,10 @@ func (s *Store) DesktopDownloadPackage(ctx context.Context, install, version, ta
 	return p, nil
 }
 
-// GrantDesktopTicket issues a download ticket while fewer than the quota are downloading, and
-// otherwise tells the install to come back later. An install holding a live ticket gets the same
-// ticket again. A version other than the active release (or a target it has no package for) is
+// GrantDesktopTicket issues a download ticket while fewer valid tickets (unexpired and unreported)
+// than the quota are out, and otherwise tells the install to come back later. An install already
+// holding a valid ticket for the same version and target gets that ticket again; a reported or
+// expired ticket is never handed out again. Lowering the quota revokes no ticket already issued. A version other than the active release (or a target it has no package for) is
 // ErrDesktopVersionNotActive. random, in [0, 1), spreads the retry times.
 func (s *Store) GrantDesktopTicket(ctx context.Context, req DesktopTicketRequest, now time.Time, random float64) (DesktopTicketGrant, error) {
 	tx, e := s.pool.Begin(ctx)
@@ -582,7 +587,10 @@ func (s *Store) GrantDesktopTicket(ctx context.Context, req DesktopTicketRequest
 	}
 	var grant DesktopTicketGrant
 	var expires time.Time
-	e = tx.QueryRow(ctx, `SELECT id, expires_at FROM v2_desktop_tickets WHERE install = $1 AND result IS NULL ORDER BY issued_at DESC LIMIT 1`, req.Install).
+	e = tx.QueryRow(ctx, `
+		SELECT id, expires_at FROM v2_desktop_tickets
+		WHERE install = $1 AND version = $2 AND target = $3 AND result IS NULL AND expires_at > $4
+		ORDER BY issued_at DESC LIMIT 1`, req.Install, req.Version, req.Target, now).
 		Scan(&grant.Ticket, &expires)
 	switch {
 	case e == nil:
@@ -595,7 +603,7 @@ func (s *Store) GrantDesktopTicket(ctx context.Context, req DesktopTicketRequest
 		return DesktopTicketGrant{}, fmt.Errorf("read desktop ticket: %w", e)
 	}
 	var downloading int
-	if e := tx.QueryRow(ctx, `SELECT count(*) FROM v2_desktop_tickets WHERE result IS NULL`).Scan(&downloading); e != nil {
+	if e := tx.QueryRow(ctx, `SELECT count(*) FROM v2_desktop_tickets WHERE result IS NULL AND expires_at > $1`, now).Scan(&downloading); e != nil {
 		return DesktopTicketGrant{}, fmt.Errorf("count desktop downloads: %w", e)
 	}
 	limit, limited := d.settings.Limit(d.quota)
@@ -666,8 +674,8 @@ type DesktopTicketReport struct {
 }
 
 // ReportDesktopTicket records a ticket's outcome. Only the first report counts; repeats are
-// accepted and ignored. A report after the ticket expired is kept, but the expiry already counted
-// as the ticket's sample. An unknown ticket is ErrNotFound.
+// accepted and ignored. A report after the ticket expired is kept for reference, but the ticket
+// stays expired (a failure) and the expiry remains its only quota sample. An unknown ticket is ErrNotFound.
 func (s *Store) ReportDesktopTicket(ctx context.Context, id string, r DesktopTicketReport, now time.Time) error {
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
@@ -707,10 +715,11 @@ func (s *Store) ReportDesktopTicket(ctx context.Context, id string, r DesktopTic
 	if r.Error != "" {
 		errorWord = &r.Error
 	}
-	// A late report keeps the expiry as the end of the download it no longer occupies.
+	// A late report changes neither the recorded result nor the end of the download, which the
+	// expiry already set.
 	if _, e := tx.Exec(ctx, `
-		UPDATE v2_desktop_tickets SET result = $2, bytes = $3, duration_ms = $4, error = $5,
-			finished_at = CASE WHEN result = 'expired' THEN finished_at ELSE $6 END, reported_at = $6
+		UPDATE v2_desktop_tickets SET result = coalesce(result, $2), reported_result = $2, bytes = $3, duration_ms = $4,
+			error = $5, finished_at = coalesce(finished_at, $6), reported_at = $6
 		WHERE id = $1`, id, result, r.Bytes, ms, errorWord, now); e != nil {
 		return fmt.Errorf("report desktop ticket: %w", e)
 	}
