@@ -65,9 +65,12 @@ Node 结束会话时要读 Agent 进程的环境，才能杀掉 Agent 起的后�
   （用户名与令牌/密码，经 `V2_MARKET_CREDENTIAL_KEY` 加密存库）；Git 同步禁用重定向（`http.followRedirects=false`），
   须填写仓库当前准确地址，更改仓库地址时需同时填写新凭据或显式清除旧凭据。
 - `V2_PLUGIN_MARKETPLACE_BRANCH`、`V2_PLUGIN_MARKETPLACE_INTERVAL`：仅官方源启用时使用，默认 main、5m。
-- `V2_DESKTOP_RELEASE_S3_*`：可选，放 desktop 安装包的 S3 兼容存储（`ENDPOINT`、`BUCKET`、`ACCESS_KEY`、`SECRET_KEY` 必须一起配，
-  另有 `REGION`、`PREFIX`、`PATH_STYLE`、`PUBLIC_BASE`，见服务 README）。只配一部分拒绝启动。不配时可由外部管理工具登记存储，
-  密钥用 `V2_MARKET_CREDENTIAL_KEY` 加密入库，此时该密钥同样要稳定保存。安装包的公开下载地址必须让 desktop 不带密钥就能读到。
+- `V2_DESKTOP_RELEASE_S3_*`：可选，放 desktop 安装包的私有 S3 兼容存储，`ENDPOINT`（只写协议和主机）、`BUCKET`、`ACCESS_KEY`、`SECRET_KEY`
+  必须一起配，另有 `PREFIX`（默认 `desktop`），见服务 README。只配一部分拒绝启动。对象按路径式地址访问，请求用 AWS Signature Version 2
+  签名；桶保持私有、不开公开读，desktop 和管理工具都只拿到服务端签的短时链接，desktop 经本服务的下载地址跳转过去，所以必须配 `V2_PUBLIC_URL`。
+  存储地址用内部 CA 签发的证书时，把 CA 加进系统信任库，或用 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指给服务进程，不要关闭证书校验；
+  服务进程配了 HTTP 代理时，把存储主机加进 `NO_PROXY`。desktop 要能直接访问存储地址才能下载。
+  不配时可由外部管理工具登记存储，密钥用 `V2_MARKET_CREDENTIAL_KEY` 加密入库，此时该密钥同样要稳定保存。
 - `V2_DESKTOP_RELEASE_MAINTAINERS`：可选，逗号分隔的账号 UUID，只有这些账号能发布和切换 desktop 版本；不配则所有已登录账号都能改。
 - `V2_MODEL_*` / `V2_ANTHROPIC_MODEL_*`：模型连接，具体变量见服务 README。
   改变连接、模型或凭据绑定可能让旧对话不能继续；在变更前通知用户，保留历史并新建对话。

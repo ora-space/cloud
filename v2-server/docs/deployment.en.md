@@ -82,12 +82,18 @@ Keep configuration and secrets in protected process-manager configuration, outsi
   and changing the URL requires supplying new credentials or explicitly clearing saved ones.
 - `V2_PLUGIN_MARKETPLACE_BRANCH` and `V2_PLUGIN_MARKETPLACE_INTERVAL`: used only with the official
   source enabled; defaults are main and 5m.
-- `V2_DESKTOP_RELEASE_S3_*`: optional S3-compatible storage for desktop installers. `ENDPOINT`,
-  `BUCKET`, `ACCESS_KEY` and `SECRET_KEY` must be set together (plus optional `REGION`, `PREFIX`,
-  `PATH_STYLE`, `PUBLIC_BASE`; see the service README); a partial configuration refuses to start.
+- `V2_DESKTOP_RELEASE_S3_*`: optional private S3-compatible storage for desktop installers.
+  `ENDPOINT` (scheme and host only), `BUCKET`, `ACCESS_KEY` and `SECRET_KEY` must be set together,
+  plus optional `PREFIX` (default `desktop`; see the service README); a partial configuration
+  refuses to start. Objects are addressed path style and requests are signed with AWS Signature
+  Version 2. Keep the bucket private, without public read: desktops and the admin tool only get
+  short-lived links the server signs, and desktops reach them through this server's download
+  route, so `V2_PUBLIC_URL` must be set. When the storage endpoint uses a certificate from an
+  internal CA, add the CA to the system trust store or point `SSL_CERT_FILE` / `SSL_CERT_DIR` at
+  it for the service; never disable verification. If the service runs with an HTTP proxy, add the
+  storage host to `NO_PROXY`. Desktops must reach the storage endpoint directly to download.
   When unset, an external admin tool may register the storage, with its keys sealed by
-  `V2_MARKET_CREDENTIAL_KEY`, which must then be kept stable as well. Desktops must be able to read
-  the installers' public URLs without keys.
+  `V2_MARKET_CREDENTIAL_KEY`, which must then be kept stable as well.
 - `V2_DESKTOP_RELEASE_MAINTAINERS`: optional comma-separated account UUIDs allowed to publish and
   activate desktop releases; when unset every signed-in account may.
 - `V2_MODEL_*` / `V2_ANTHROPIC_MODEL_*`: see the service README for model connections.
