@@ -411,7 +411,9 @@ func (h *handler) desktopActivations(w http.ResponseWriter, r *http.Request, _ s
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": ""})
 }
 
-func (h *handler) desktopDistribution(w http.ResponseWriter, r *http.Request, _ store.User) {
+// desktopDistribution shows the download state. Everyone signed in sees the totals; only
+// maintainers also get the downloads one by one, which carry install ids.
+func (h *handler) desktopDistribution(w http.ResponseWriter, r *http.Request, u store.User) {
 	s, ok := h.desktopReleases(w)
 	if !ok {
 		return
@@ -420,6 +422,9 @@ func (h *handler) desktopDistribution(w http.ResponseWriter, r *http.Request, _ 
 	if e != nil {
 		internal(w, "desktop distribution", e)
 		return
+	}
+	if !h.opts.DesktopReleases.IsMaintainer(u.ID) {
+		view.Recent = nil
 	}
 	writeJSON(w, http.StatusOK, view)
 }

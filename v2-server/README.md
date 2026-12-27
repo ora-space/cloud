@@ -195,11 +195,11 @@ desktop 这边（公开，不需要登录）：
 | `GET /api/v2/desktop-updates/download?version=&target=&arch=&install=` | 这个 `install` 持有这个版本、这个平台未上报且未过期的票时 `302`，`Location` 是包在私有桶里 15 分钟有效的预签名 GET（`Cache-Control: no-store`），updater 自动跟随跳转；没有这样的票 `403 ticket_required`；不是生效版本或没有这个平台的包 `409 version_not_active` |
 | `POST /api/v2/desktop-updates/tickets/{ticket}/report` | `{result: succeeded\|failed, bytes, durationMs, error}`，`204`；只有第一次上报计数，之后重复上报照收不计；票过期后才到的上报只留作参考，不改已记下的结果（过期算失败），也不参与名额调整；票不存在 `404 ticket_not_found`，字段不合法 `400 invalid_ticket_report` |
 
-名额默认按下载耗时自动调整（加性增、乘性减）：每发出 `sampleSize` 张票算一轮，一轮里失败或过期达到一半及以上、或耗时中位数超过 `targetSeconds` 的 1.5 倍就乘 `decreaseFactor`，中位数不超过目标且这一轮确实有人排队才加 `increaseStep`，都在 `minConcurrent`～`maxConcurrent` 之间；也可以固定（`fixed`）或关闭（`off`，不限）。票过 `ticketTtlSeconds` 没上报算过期，在下次有人领票、上报或查看时顺手结算，没有后台任务。切换生效版本时名额回到下限重新调；暂停（生效版本设为空）不重置。下载票保留 30 天，检查记录保留 90 天，过期的在写入时顺手删除。
+名额默认按下载耗时自动调整（加性增、乘性减）：这一轮发出的票里凑齐 `sampleSize` 个结果（有效期内的第一次上报，或到期没上报记一次失败）就评估一轮，之前发出的票不计；一轮里失败或过期达到一半及以上、或耗时中位数（失败按无穷长）超过 `targetSeconds` 的 1.5 倍就乘 `decreaseFactor`，中位数不超过目标且这一轮确实有人因名额已满领到 `wait` 才加 `increaseStep`（名额恰好用满、但没人来领时不加），都在 `minConcurrent`～`maxConcurrent` 之间；也可以固定（`fixed`）或关闭（`off`，不限）。票过 `ticketTtlSeconds` 没上报算过期，在下次有人领票、上报或查看时顺手结算，没有后台任务。切换生效版本时名额回到下限重新调；暂停（生效版本设为空）不重置。下载票保留 30 天，检查记录保留 90 天，过期的在写入时顺手删除。
 
 存储桶是私有的，不开公开读：桶里的对象只能凭服务端签的短时链接访问。上传和下载用 Signature Version 2 预签名链接（查询参数 `AWSAccessKeyId`、`Expires`、`Signature`，Content-Type 按空签名，所以上传时不用带特定 Content-Type）；存储网关不接受预签名的 DELETE 和列举，删除和列举由服务端自己用 `Authorization: AWS <AK>:<签名>` 头签名完成。桶开了版本控制，删除测试对象时服务端先列出这个键的全部版本和删除标记，再逐个按 `versionId` 删掉，不留删除标记。
 
-`install` 是 desktop 自己生成的随机标识，不对应任何人：检查记录、统计表、下载票里只有它和版本、时间，不存账号 id 和 IP，也不把它与账号或 IP 关联，日志里不写它。统计接口只返回聚合数；下载页的最近下载列出 `install`，供维护者看单次下载的结果。
+`install` 是 desktop 自己生成的随机标识，不对应任何人：检查记录、统计表、下载票里只有它和版本、时间，不存账号 id 和 IP，也不把它与账号或 IP 关联，日志里不写它。统计接口只返回聚合数；`GET /api/v2/desktop-releases/distribution` 的最近下载（`recent`）逐条列出 `install`、版本、结果、字节数、用时、错误短词和起止时间，只返回给维护者，供他们看单次下载的结果，其他已登录账号拿到的回答里没有这一项；任何人都拿不到票的编号（desktop 凭它上报，读到它就能替人结束下载）。
 
 外部管理工具这边（会话或 desktop 令牌。写操作只对 `V2_DESKTOP_RELEASE_MAINTAINERS` 名单里的账号开放，否则 `403 not_maintainer`；名单为空时谁都不能写，读只要求登录）：
 
@@ -209,7 +209,7 @@ desktop 这边（公开，不需要登录）：
 | `DELETE /api/v2/desktop-releases/{version}` | 删除从没生效过的版本 `204`；生效过的 `409 release_locked`；`404 release_not_found` |
 | `PUT /api/v2/desktop-releases/active` | `{version, expected}`：`version` 为空表示暂停更新；`expected` 是调用方看到的当前生效版本，不符 `409 active_changed`，防止两个人互相覆盖 |
 | `GET /api/v2/desktop-releases/activations` | 全部切换记录，新的在前 |
-| `GET /api/v2/desktop-releases/distribution`、`PUT .../distribution/settings` | 名额、下载中与排队人数、最近一小时曲线、最近下载、名额调整记录、各版本安装数；改名额参数带 `revision`，不符 `409 settings_changed`，越界 `400 invalid_distribution_settings`（`params.field`、`params.reason`） |
+| `GET /api/v2/desktop-releases/distribution`、`PUT .../distribution/settings` | 名额、下载中与排队人数、最近一小时曲线、名额调整记录、各版本安装数，维护者另有最近 50 次下载（`recent`，见上文）；改名额参数带 `revision`，不符 `409 settings_changed`，越界 `400 invalid_distribution_settings`（`params.field`、`params.reason`） |
 | `GET /api/v2/desktop-releases/storage`、`PUT` 同路径 | 查看存储（不返回 secret key，access key 只显示末 4 位）；登记或替换存储（`{endpoint, bucket, prefix, accessKey, secretKey, revision}`，`endpoint` 规则同环境变量，http 非回环地址 `400 invalid_storage`（`field: endpoint`）；`prefix` 省略或为空时用 `desktop`），服务端先用预签名链接试传、读回并比对一个测试对象，再删掉它的全部版本，成功才保存，密钥用 `V2_MARKET_CREDENTIAL_KEY` 加密入库；不填 `secretKey` 沿用已登记的。部署配了 `V2_DESKTOP_RELEASE_S3_*` 或没有 `V2_MARKET_CREDENTIAL_KEY` 时 `409 storage_not_registrable`；格式不合法 `400 invalid_storage`；试传失败 `400 storage_unreachable`（`params.reason`） |
 | `POST /api/v2/desktop-releases/uploads` | `{version, file, sha256, size}`，返回 `{key, method:"PUT", url, headers, expiresAt}`：15 分钟有效的预签名 PUT，上传时只带 `headers` 里的头（目前为空），对象键由服务端定为 `<prefix>/<version>/<sha256 前 12 位>/<file>`；`file` 必须是 `Ora_<version>_….exe` 这类安装包文件名。生效过的版本 `409 release_locked`；没有可用存储 `409 storage_not_configured` |
 | `POST /api/v2/desktop-releases/downloads/sign` | `{key}`（前缀下的对象键），返回 15 分钟有效的预签名 GET `{key, method:"GET", url, headers, expiresAt}`，供管理工具登记前下载核对；键不合法 `400 invalid_key` |

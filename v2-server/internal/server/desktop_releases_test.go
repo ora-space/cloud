@@ -405,6 +405,21 @@ func TestDesktopReleaseWritesNeedAMaintainerWhenListed(t *testing.T) {
 		f.expect("GET", path, bobToken, nil, 200, "")
 	}
 	f.expect("POST", base, aliceToken, releaseBody("0.9.1"), 201, "")
+
+	// Downloads one by one carry install ids: only maintainers see them, and never the ticket id
+	// a desktop reports with. Everyone else signed in sees the totals.
+	f.expect("PUT", base+"/active", aliceToken, map[string]any{"version": "0.9.1", "expected": nil}, 204, "")
+	f.expect("POST", "/api/v2/desktop-updates/tickets", "", map[string]any{"install": "4f1c-aa", "version": "0.9.1", "target": "windows-x86_64"}, 200, "")
+	if d := f.expect("GET", base+"/distribution", bobToken, nil, 200, ""); d["recent"] != nil || d["totals"].(map[string]any)["granted"] != 1.0 {
+		t.Fatalf("distribution for a non-maintainer = %v", d)
+	}
+	recent, _ := f.expect("GET", base+"/distribution", aliceToken, nil, 200, "")["recent"].([]any)
+	if len(recent) != 1 {
+		t.Fatalf("recent for a maintainer = %v", recent)
+	}
+	if one := recent[0].(map[string]any); one["install"] != "4f1c-aa" || one["ticket"] != nil {
+		t.Fatalf("download for a maintainer = %v", one)
+	}
 }
 
 // Without V2_DESKTOP_RELEASE_MAINTAINERS nobody may change anything: management is read-only.

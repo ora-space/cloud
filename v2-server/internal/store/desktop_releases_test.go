@@ -191,7 +191,7 @@ func TestDesktopTicketsHonorTheQuota(t *testing.T) {
 		t.Fatalf("after report = %+v", d)
 	}
 	for _, r := range d.Recent {
-		if r.Ticket == a.Ticket && (*r.Result != "succeeded" || *r.DurationMs != 9000 || r.Install != "a") {
+		if r.Install == "a" && (*r.Result != "succeeded" || *r.DurationMs != 9000) {
 			t.Fatalf("recent = %+v", r)
 		}
 	}

@@ -486,7 +486,7 @@
         "tags": [
           "desktop-releases"
         ],
-        "description": "The download quota, downloads in progress and recent, quota changes and installs by version.",
+        "description": "The download quota, downloads in progress, quota changes and installs by version for anyone signed in; the downloads one by one (recent) only for maintainers.",
         "security": [
           {
             "desktopToken": []
@@ -1806,9 +1806,6 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "ticket": {
-            "type": "string"
-          },
           "install": {
             "type": "string"
           },
@@ -1843,11 +1840,11 @@
           }
         },
         "required": [
-          "ticket",
           "install",
           "version",
           "issuedAt"
-        ]
+        ],
+        "description": "One download, for maintainers only. The ticket id is left out: it is what the desktop reports with, so whoever reads it could end the download. A report after expiry shows its bytes, durationMs and error while result stays expired."
       },
       "Distribution": {
         "type": "object",
@@ -1952,7 +1949,8 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Download"
-            }
+            },
+            "description": "The latest 50 downloads, newest first. Present only for maintainers (V2_DESKTOP_RELEASE_MAINTAINERS); anyone else signed in gets the totals without it."
           },
           "adjustments": {
             "type": "array",
@@ -2013,7 +2011,6 @@
           "packageSize",
           "totals",
           "history",
-          "recent",
           "adjustments",
           "versions"
         ]

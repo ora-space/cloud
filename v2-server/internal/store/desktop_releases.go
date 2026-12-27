@@ -740,9 +740,10 @@ func (d *distribution) record(ctx context.Context, tx pgx.Tx, id string, round i
 	return nil
 }
 
-// DesktopDownload is one ticket as the download page lists it.
+// DesktopDownload is one ticket as the download page lists it, for maintainers only. It leaves
+// out the ticket id: the id is what a desktop reports with, so whoever reads it could end that
+// download. A late report's bytes, duration and error show here while Result stays expired.
 type DesktopDownload struct {
-	Ticket     string     `json:"ticket"`
 	Install    string     `json:"install"`
 	Version    string     `json:"version"`
 	Result     *string    `json:"result,omitempty"`
@@ -774,10 +775,12 @@ type DesktopDistribution struct {
 		Failed    int        `json:"failed"`
 		Expired   int        `json:"expired"`
 	} `json:"totals"`
-	History     []DesktopDistributionPoint `json:"history"`
-	Recent      []DesktopDownload          `json:"recent"`
-	Adjustments []DesktopQuotaChange       `json:"adjustments"`
-	Versions    []DesktopVersionInstalls   `json:"versions"`
+	History []DesktopDistributionPoint `json:"history"`
+	// Recent is the latest downloads one by one. The server leaves it out (nil) for anyone not a
+	// maintainer, who sees only the totals above; a maintainer always gets an array, even empty.
+	Recent      []DesktopDownload        `json:"recent,omitzero"`
+	Adjustments []DesktopQuotaChange     `json:"adjustments"`
+	Versions    []DesktopVersionInstalls `json:"versions"`
 }
 
 // DesktopDistributionPoint is one minute of the last hour.
@@ -901,14 +904,14 @@ func (d *distribution) view(ctx context.Context, tx pgx.Tx, now time.Time) (Desk
 		return v, fmt.Errorf("read desktop history: %w", e)
 	}
 	rows, e = tx.Query(ctx, `
-		SELECT id, install, version, result, bytes, duration_ms, error, issued_at, finished_at
+		SELECT install, version, result, bytes, duration_ms, error, issued_at, finished_at
 		FROM v2_desktop_tickets ORDER BY issued_at DESC, id LIMIT 50`)
 	if e != nil {
 		return v, fmt.Errorf("read desktop downloads: %w", e)
 	}
 	v.Recent, e = pgx.CollectRows(rows, func(row pgx.CollectableRow) (DesktopDownload, error) {
 		var x DesktopDownload
-		return x, row.Scan(&x.Ticket, &x.Install, &x.Version, &x.Result, &x.Bytes, &x.DurationMs, &x.Error, &x.IssuedAt, &x.FinishedAt)
+		return x, row.Scan(&x.Install, &x.Version, &x.Result, &x.Bytes, &x.DurationMs, &x.Error, &x.IssuedAt, &x.FinishedAt)
 	})
 	if e != nil {
 		return v, fmt.Errorf("read desktop downloads: %w", e)
