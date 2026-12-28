@@ -24,6 +24,7 @@ var (
 	_ Store                 = (*store.Store)(nil)
 	_ chatStore             = (*store.Store)(nil)
 	_ dashboardStore        = (*store.Store)(nil)
+	_ desktopReleaseStore   = (*store.Store)(nil)
 	_ historyStore          = (*store.Store)(nil)
 	_ scheduleActionStore   = (*store.Store)(nil)
 	_ scheduleStore         = (*store.Store)(nil)
