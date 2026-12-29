@@ -189,6 +189,12 @@ Ingress requirements:
 - IDaaS callback: the callback is fixed at
   `<V2_PUBLIC_URL>/auth/callback/huawei-idaas`, derived only from `V2_PUBLIC_URL` and printed at
   startup; the ingress must forward this path with its query string unchanged.
+- Access logs must not record the query string of `/api/v2/desktop-updates/latest` and
+  `/api/v2/desktop-updates/download`. Their query strings carry the desktop's install ID
+  (`install`); an ingress that logs the request line as usual writes the install ID and the client
+  IP on the same line. For these two paths, log only the path, or drop the `install` parameter
+  before logging. v2-server keeps no access log of its own; the install ID sent when requesting
+  and reporting a download ticket is in the request body, which ingresses normally do not log.
 
 The hop from the ingress to `V2_ADDR` is unencrypted HTTP. Use HTTP/1.1 on this hop; v2-server does
 not speak cleartext HTTP/2 (h2c). When the ingress runs on the same host, bind `V2_ADDR` to
@@ -210,6 +216,8 @@ Before deployment, confirm and record with the enterprise network or gateway own
 - request body limit and whether it can be adjusted;
 - whether it rewrites paths, `Origin` or `Set-Cookie`, and whether that can be turned off;
 - whether it routes to a single v2-server instance;
+- whether access logs record query strings, and whether the two update paths above can be logged
+  by path only or with the `install` parameter removed;
 - where it runs relative to the v2-server host: the same host, or another host and its internal
   address (for the firewall rule).
 
